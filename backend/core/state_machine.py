@@ -1,7 +1,8 @@
 """
 SpeakAI — Session State Machine
 
-Enforces the lifecycle: INIT → READY → ACTIVE → DEGRADED → FAILED.
+Enforces the lifecycle INIT → READY → ACTIVE ⇄ DEGRADED, with FAILED reachable
+from any running state.
 All state transitions go through this module so illegitimate states
 are impossible and every transition is logged.
 """
@@ -10,13 +11,13 @@ from __future__ import annotations
 
 import logging
 import time
-from enum import Enum
-from typing import Callable, Dict, List, Optional, Set
+from collections.abc import Callable
+from enum import StrEnum
 
 logger = logging.getLogger("speakai.state")
 
 
-class SessionState(str, Enum):
+class SessionState(StrEnum):
     """Strict session lifecycle states."""
     INIT = "init"            # Service created, not started
     READY = "ready"          # Agent joined call, waiting for tracks
@@ -25,17 +26,20 @@ class SessionState(str, Enum):
     FAILED = "failed"        # Unrecoverable error
 
 
-class SessionMode(str, Enum):
+class SessionMode(StrEnum):
     """Explicit operating mode — never inferred silently."""
     MULTIMODAL = "multimodal"    # Video + audio + model
-    AUDIO_ONLY = "audio_only"    # Audio only, no video frames
+    AUDIO_ONLY = "audio_only"    # Microphone but no camera frames
+    VIDEO_ONLY = "video_only"    # Camera but no microphone audio
     UNAVAILABLE = "unavailable"  # No capabilities active
 
 
 # Legal state transitions
-_TRANSITIONS: Dict[SessionState, Set[SessionState]] = {
+_TRANSITIONS: dict[SessionState, set[SessionState]] = {
     SessionState.INIT:     {SessionState.READY, SessionState.FAILED},
-    SessionState.READY:    {SessionState.ACTIVE, SessionState.DEGRADED, SessionState.FAILED, SessionState.INIT},
+    SessionState.READY:    {
+        SessionState.ACTIVE, SessionState.DEGRADED, SessionState.FAILED, SessionState.INIT,
+    },
     SessionState.ACTIVE:   {SessionState.DEGRADED, SessionState.FAILED, SessionState.INIT},
     SessionState.DEGRADED: {SessionState.ACTIVE, SessionState.FAILED, SessionState.INIT},
     SessionState.FAILED:   {SessionState.INIT},
@@ -50,17 +54,17 @@ class SessionStateMachine:
         sm = SessionStateMachine(on_transition=my_callback)
         sm.transition(SessionState.READY)        # OK
         sm.transition(SessionState.ACTIVE)       # OK
-        sm.transition(SessionState.INIT)         # illegal from ACTIVE → raises
+        sm.transition(SessionState.READY)        # illegal from ACTIVE → raises
     """
 
     def __init__(
         self,
-        on_transition: Optional[Callable[[SessionState, SessionState, str], None]] = None,
+        on_transition: Callable[[SessionState, SessionState, str], None] | None = None,
     ) -> None:
         self._state = SessionState.INIT
         self._mode = SessionMode.UNAVAILABLE
         self._on_transition = on_transition
-        self._history: List[Dict] = []
+        self._history: list[dict] = []
         self._entered_at = time.time()
 
     @property
@@ -72,7 +76,7 @@ class SessionStateMachine:
         return self._mode
 
     @property
-    def history(self) -> List[Dict]:
+    def history(self) -> list[dict]:
         return list(self._history)
 
     def transition(self, target: SessionState, reason: str = "") -> None:

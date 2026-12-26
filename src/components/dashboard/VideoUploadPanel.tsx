@@ -1,401 +1,263 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import { cn } from "@/lib/utils";
-import {
-  Upload,
-  Video,
-  Loader2,
-  CheckCircle2,
-  AlertTriangle,
-  X,
-  Play,
-  Clock,
-  Film,
-  BarChart3,
-  Eye,
-  PersonStanding,
-  Activity,
-  Smile,
-  Brain,
-} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, Film, Loader2, Play, Upload, X } from "lucide-react";
+import ScoreChart from "@/components/analytics/ScoreChart";
 import GlassCard from "@/components/ui/GlassCard";
+import { API_URL, errorFrom } from "@/lib/config";
+import { formatDuration, SCORES, show } from "@/lib/metrics";
+import { scoreOf } from "@/lib/sessionRecorder";
+import { addSession, type MetricAverages, type TimelinePoint } from "@/lib/sessionStore";
+import { cn } from "@/lib/utils";
 
-/* ------------------------------------------------------------------ */
-/*  Types                                                              */
-/* ------------------------------------------------------------------ */
+const MAX_MB = 200;
 
-interface TimelinePoint {
-  time_s: number;
-  eye_contact: number;
-  head_stability: number;
-  posture_score: number;
-  facial_engagement: number;
-  attention_intensity: number;
-}
-
-interface AnalysisResult {
-  status: string;
+interface AnalysisResponse {
   video_info: {
     duration_s: number;
-    total_frames: number;
-    fps: number;
     resolution: string;
     frames_analyzed: number;
+    face_visible_pct: number;
+    truncated: boolean;
   };
-  metrics: {
-    eye_contact: number;
-    head_stability: number;
-    posture_score: number;
-    facial_engagement: number;
-    attention_intensity: number;
-    overall_score: number;
-  };
+  metrics: Omit<MetricAverages, "words_per_minute"> & { overall_score: number };
+  timeline: Array<Omit<MetricAverages, "words_per_minute"> & { time_s: number }>;
+}
+
+interface Result {
+  info: AnalysisResponse["video_info"];
+  metrics: MetricAverages;
+  score: number | null;
   timeline: TimelinePoint[];
-  error?: string;
 }
 
-type UploadStatus = "idle" | "selected" | "uploading" | "analyzing" | "done" | "error";
+type State =
+  | { step: "empty"; error?: string }
+  | { step: "selected"; file: File; url: string }
+  | { step: "working"; uploaded: number }
+  | { step: "done"; name: string; result: Result };
 
-/* ------------------------------------------------------------------ */
-/*  Mini sparkline                                                     */
-/* ------------------------------------------------------------------ */
-
-function Sparkline({ data, color, height = 32 }: { data: number[]; color: string; height?: number }) {
-  if (data.length < 2) return null;
-  const max = Math.max(...data, 1);
-  const min = Math.min(...data, 0);
-  const range = max - min || 1;
-  const w = 200;
-  const pts = data
-    .map((v, i) => `${(i / (data.length - 1)) * w},${height - ((v - min) / range) * (height - 4) - 2}`)
-    .join(" ");
-
-  return (
-    <svg viewBox={`0 0 ${w} ${height}`} className="w-full" style={{ height }}>
-      <polyline
-        points={pts}
-        fill="none"
-        stroke={color}
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        style={{ filter: `drop-shadow(0 0 4px ${color}40)` }}
-      />
-    </svg>
-  );
+/** POST with upload progress, which fetch() still can't report. */
+function upload(file: File, onProgress: (fraction: number) => void, signal: AbortSignal) {
+  return new Promise<AnalysisResponse>((resolve, reject) => {
+    const body = new FormData();
+    body.append("file", file);
+    const xhr = new XMLHttpRequest();
+    xhr.responseType = "json";
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.onload = () =>
+      xhr.status === 200
+        ? resolve(xhr.response)
+        : reject(new Error(errorFrom(xhr.response, `The server returned an error (${xhr.status}).`)));
+    xhr.onerror = () => reject(new Error("Can't reach the server. Is the Python backend running?"));
+    signal.addEventListener("abort", () => xhr.abort());
+    xhr.open("POST", `${API_URL}/analyze-video`);
+    xhr.send(body);
+  });
 }
 
-/* ------------------------------------------------------------------ */
-/*  Score ring                                                         */
-/* ------------------------------------------------------------------ */
-
-function ScoreRing({ value, color, label, size = 80 }: { value: number; color: string; label: string; size?: number }) {
-  const r = (size - 10) / 2;
-  const c = 2 * Math.PI * r;
-  return (
-    <div className="flex flex-col items-center gap-1">
-      <div className="relative flex items-center justify-center" style={{ width: size, height: size }}>
-        <svg width={size} height={size} className="-rotate-90">
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="5" />
-          <motion.circle
-            cx={size / 2} cy={size / 2} r={r} fill="none" stroke={color} strokeWidth="5"
-            strokeLinecap="round" strokeDasharray={c}
-            initial={{ strokeDashoffset: c }}
-            animate={{ strokeDashoffset: c * (1 - value / 100) }}
-            transition={{ duration: 1.2, ease: [0.25, 0.1, 0.25, 1] as const }}
-            style={{ filter: `drop-shadow(0 0 6px ${color}40)` }}
-          />
-        </svg>
-        <span className="absolute text-sm font-bold text-white/80">{Math.round(value)}%</span>
-      </div>
-      <span className="text-[10px] text-white/40 uppercase tracking-wider">{label}</span>
-    </div>
-  );
+function toResult({ video_info, metrics, timeline }: AnalysisResponse): Result {
+  const averages: MetricAverages = {
+    eye_contact: metrics.eye_contact,
+    head_stability: metrics.head_stability,
+    posture_score: metrics.posture_score,
+    facial_engagement: metrics.facial_engagement,
+    words_per_minute: null,
+  };
+  // About 60 points: enough for the chart, small enough to keep in history.
+  const every = Math.ceil(timeline.length / 60);
+  return {
+    info: video_info,
+    metrics: averages,
+    score: scoreOf(averages),
+    timeline: timeline
+      .filter((_, i) => i % every === 0)
+      .map(({ time_s, ...p }) => ({
+        time: time_s,
+        eye_contact: p.eye_contact,
+        head_stability: p.head_stability,
+        posture_score: p.posture_score,
+        facial_engagement: p.facial_engagement,
+        words_per_minute: null,
+      })),
+  };
 }
 
-/* ------------------------------------------------------------------ */
-/*  Feedback generator                                                 */
-/* ------------------------------------------------------------------ */
-
-function generateFeedback(m: AnalysisResult["metrics"]): { severity: "good" | "warn" | "bad"; text: string }[] {
-  const fb: { severity: "good" | "warn" | "bad"; text: string }[] = [];
-
-  if (m.eye_contact >= 70) fb.push({ severity: "good", text: "Great eye contact — you look confident and engaged." });
-  else if (m.eye_contact >= 45) fb.push({ severity: "warn", text: "Eye contact is inconsistent — try looking at the camera more often." });
-  else fb.push({ severity: "bad", text: "Low eye contact detected — practice maintaining a steady gaze toward your audience." });
-
-  if (m.posture_score >= 75) fb.push({ severity: "good", text: "Posture is upright and professional." });
-  else if (m.posture_score >= 50) fb.push({ severity: "warn", text: "Posture could improve — sit or stand straighter." });
-  else fb.push({ severity: "bad", text: "Slouching detected — align your shoulders and sit upright." });
-
-  if (m.head_stability >= 70) fb.push({ severity: "good", text: "Head is steady — no distracting movements." });
-  else fb.push({ severity: "warn", text: "Excessive head movement detected — try to keep your head still while speaking." });
-
-  if (m.facial_engagement >= 65) fb.push({ severity: "good", text: "Expressive facial engagement — good energy!" });
-  else fb.push({ severity: "warn", text: "Facial expression is flat — add more expression to keep your audience engaged." });
-
-  if (m.overall_score >= 70) fb.push({ severity: "good", text: `Overall score: ${Math.round(m.overall_score)}% — solid performance!` });
-  else if (m.overall_score >= 50) fb.push({ severity: "warn", text: `Overall score: ${Math.round(m.overall_score)}% — room for improvement.` });
-  else fb.push({ severity: "bad", text: `Overall score: ${Math.round(m.overall_score)}% — practice regularly to improve.` });
-
-  return fb;
-}
-
-/* ------------------------------------------------------------------ */
-/*  Main component                                                     */
-/* ------------------------------------------------------------------ */
-
-export default function VideoUploadPanel({ className }: { className?: string }) {
-  const [status, setStatus] = useState<UploadStatus>("idle");
-  const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<string | null>(null);
-  const [progress, setProgress] = useState(0);
-  const [result, setResult] = useState<AnalysisResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+export default function VideoUploadPanel() {
+  const [state, setState] = useState<State>({ step: "empty" });
+  const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const [dragOver, setDragOver] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const previewUrl = state.step === "selected" ? state.url : null;
 
-  /* ---- File selection ---- */
-  const handleFile = useCallback((f: File) => {
-    if (!f.type.startsWith("video/")) { setError("Please select a video file."); return; }
-    if (f.size > 200 * 1024 * 1024) { setError("Max file size is 200 MB."); return; }
-    setFile(f);
-    setPreview(URL.createObjectURL(f));
-    setStatus("selected");
-    setError(null);
-    setResult(null);
-  }, []);
+  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => () => void (previewUrl && URL.revokeObjectURL(previewUrl)), [previewUrl]);
 
-  const onDrop = useCallback((e: React.DragEvent) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f) handleFile(f); }, [handleFile]);
-  const onDragOver = useCallback((e: React.DragEvent) => { e.preventDefault(); setDragOver(true); }, []);
-  const onDragLeave = useCallback(() => setDragOver(false), []);
-
-  /* ---- Analyze ---- */
-  const analyze = useCallback(async () => {
+  const choose = (file: File | undefined) => {
     if (!file) return;
-    setStatus("uploading");
-    setError(null);
-    setProgress(0);
-
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-
-      const resp = await new Promise<AnalysisResult>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.upload.addEventListener("progress", (e) => {
-          if (e.lengthComputable) {
-            const pct = Math.round((e.loaded / e.total) * 50);
-            setProgress(pct);
-            if (pct >= 50) setStatus("analyzing");
-          }
-        });
-        xhr.addEventListener("load", () => {
-          try { xhr.status >= 200 && xhr.status < 300 ? resolve(JSON.parse(xhr.responseText)) : reject(new Error(JSON.parse(xhr.responseText).error || `Error ${xhr.status}`)); }
-          catch { reject(new Error(`Server error ${xhr.status}`)); }
-        });
-        xhr.addEventListener("error", () => reject(new Error("Network error")));
-        xhr.open("POST", "http://localhost:8080/analyze-video");
-        xhr.send(formData);
-
-        // Simulate analysis progress after upload completes
-        let ap = 50;
-        const iv = setInterval(() => { if (ap < 95) { ap += Math.random() * 8; setProgress(Math.min(95, Math.round(ap))); } else clearInterval(iv); }, 500);
-        xhr.addEventListener("load", () => clearInterval(iv));
-        xhr.addEventListener("error", () => clearInterval(iv));
-      });
-
-      if (resp.error) throw new Error(resp.error);
-      setProgress(100);
-      setResult(resp);
-      setStatus("done");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Analysis failed");
-      setStatus("error");
+    if (!file.type.startsWith("video/")) return setState({ step: "empty", error: "That isn't a video file." });
+    if (file.size > MAX_MB * 1024 * 1024) {
+      return setState({ step: "empty", error: `That video is over ${MAX_MB} MB. Try a shorter one.` });
     }
-  }, [file]);
+    setState({ step: "selected", file, url: URL.createObjectURL(file) });
+  };
 
-  /* ---- Reset ---- */
-  const reset = useCallback(() => {
-    if (preview) URL.revokeObjectURL(preview);
-    setFile(null); setPreview(null); setStatus("idle"); setProgress(0); setResult(null); setError(null);
-  }, [preview]);
-
-  const metricColor = (v: number) => (v >= 70 ? "#22C55E" : v >= 50 ? "#F59E0B" : "#EF4444");
-
-  /* ================================================================== */
+  const analyze = async (file: File) => {
+    const abort = new AbortController();
+    abortRef.current = abort;
+    setState({ step: "working", uploaded: 0 });
+    try {
+      const response = await upload(file, (uploaded) => setState({ step: "working", uploaded }), abort.signal);
+      const result = toResult(response);
+      setState({ step: "done", name: file.name, result });
+      addSession({
+        title: file.name,
+        scenario: null,
+        source: "upload",
+        durationSeconds: Math.round(result.info.duration_s),
+        score: result.score,
+        metrics: result.metrics,
+        fillerWords: null,
+        timeline: result.timeline,
+      });
+    } catch (e) {
+      setState({ step: "empty", error: e instanceof Error ? e.message : "The analysis failed." });
+    }
+  };
 
   return (
-    <GlassCard className={cn("p-0 overflow-hidden", className)} hover={false}>
-      {/* Header */}
-      <div className="flex items-center gap-2 px-5 py-3 border-b border-white/[0.06]">
-        <Video className="w-4 h-4 text-[#8B5CF6]" />
-        <h3 className="text-sm font-semibold text-white/80">Video Analysis</h3>
-        <span className="ml-auto text-[10px] text-white/30 uppercase tracking-wider">
-          {status === "done" ? "Complete" : status === "analyzing" ? "Processing…" : status === "uploading" ? "Uploading…" : "Upload a video"}
-        </span>
+    <GlassCard className="overflow-hidden" hover={false}>
+      <div className="flex items-center gap-2 px-5 py-4 border-b border-white/[0.06]">
+        <Film className="w-4 h-4 text-[#A78BFA]" />
+        <h2 className="text-sm font-semibold text-white/80">Analyse a recording</h2>
+        <p className="ml-auto text-xs text-white/50 hidden sm:block">Runs on your own server. No API keys needed.</p>
       </div>
 
-      <AnimatePresence mode="wait">
-        {/* ── IDLE / ERROR: Drop zone ── */}
-        {(status === "idle" || status === "error") && (
-          <motion.div
-            key="dropzone"
-            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            onDrop={onDrop} onDragOver={onDragOver} onDragLeave={onDragLeave}
-            onClick={() => inputRef.current?.click()}
-            className={cn(
-              "flex flex-col items-center justify-center gap-4 p-10 cursor-pointer transition-colors min-h-[260px]",
-              dragOver ? "bg-[#4F8CFF]/10" : "hover:bg-white/[0.02]",
-            )}
-          >
-            <input ref={inputRef} type="file" accept="video/*" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); e.target.value = ""; }} />
-            <motion.div
-              animate={dragOver ? { scale: 1.1, y: -4 } : { scale: 1, y: 0 }}
-              className="w-14 h-14 rounded-2xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/20 flex items-center justify-center"
-            >
-              <Upload className="w-6 h-6 text-[#8B5CF6]/70" />
-            </motion.div>
-            <div className="text-center">
-              <p className="text-sm font-medium text-white/70">Drop a video here or <span className="text-[#8B5CF6]">browse</span></p>
-              <p className="text-xs text-white/30 mt-1">MP4, WebM, MOV — up to 200 MB</p>
-            </div>
-            {error && (
-              <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/20">
-                <AlertTriangle className="w-3.5 h-3.5 text-[#EF4444]" />
-                <span className="text-xs text-[#EF4444]/80">{error}</span>
-              </div>
-            )}
-          </motion.div>
-        )}
+      {state.step === "empty" && (
+        <button
+          type="button"
+          onClick={() => inputRef.current?.click()}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            choose(e.dataTransfer.files[0]);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          className={cn(
+            "w-full flex flex-col items-center justify-center gap-3 p-10 min-h-[200px] transition-colors",
+            dragging ? "bg-[#8B5CF6]/10" : "hover:bg-white/[0.02]",
+          )}
+        >
+          <Upload className="w-7 h-7 text-[#A78BFA]" />
+          <span className="text-sm text-white/80">Drop a video here, or click to choose one</span>
+          <span className="text-xs text-white/50">
+            MP4, WebM or MOV up to {MAX_MB} MB. Scores eye contact, posture, stability and engagement.
+          </span>
+          {state.error && (
+            <span role="alert" className="flex items-center gap-2 text-sm text-[#F87171]">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0" /> {state.error}
+            </span>
+          )}
+        </button>
+      )}
+      <input
+        ref={inputRef}
+        type="file"
+        accept="video/*"
+        className="hidden"
+        aria-label="Choose a video"
+        onChange={(e) => {
+          choose(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
 
-        {/* ── SELECTED: preview + Analyze button ── */}
-        {status === "selected" && preview && (
-          <motion.div key="preview" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="relative">
-            <video src={preview} className="w-full aspect-video object-cover" controls playsInline />
-            <div className="absolute bottom-0 inset-x-0 p-3 bg-gradient-to-t from-black/80 to-transparent flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Film className="w-3.5 h-3.5 text-white/50" />
-                <span className="text-xs text-white/60 truncate max-w-[180px]">{file?.name}</span>
-                <span className="text-[10px] text-white/30">{file ? `${(file.size / 1024 / 1024).toFixed(1)} MB` : ""}</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <button onClick={reset} className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 transition-colors"><X className="w-3.5 h-3.5 text-white/60" /></button>
-                <button onClick={analyze} className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#8B5CF6] text-white hover:bg-[#8B5CF6]/90 transition-colors">
-                  <Play className="w-3.5 h-3.5" /> Analyze Speaking
-                </button>
-              </div>
-            </div>
-          </motion.div>
-        )}
-
-        {/* ── UPLOADING / ANALYZING ── */}
-        {(status === "uploading" || status === "analyzing") && (
-          <motion.div key="progress" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            className="flex flex-col items-center justify-center gap-5 p-10 min-h-[260px]"
-          >
-            <div className="relative">
-              <Loader2 className="w-12 h-12 text-[#8B5CF6] animate-spin" />
-              <div className="absolute inset-0 flex items-center justify-center">
-                <span className="text-[10px] font-bold text-white/60">{progress}%</span>
-              </div>
-            </div>
-            <div className="text-center">
-              <p className="text-sm font-medium text-white/70">{status === "uploading" ? "Uploading video…" : "Analyzing with MediaPipe…"}</p>
-              <p className="text-xs text-white/30 mt-1">{status === "uploading" ? "Sending to server" : "Processing eye contact, posture & engagement"}</p>
-            </div>
-            <div className="w-full max-w-xs h-1.5 bg-white/[0.06] rounded-full overflow-hidden">
-              <motion.div className="h-full rounded-full bg-[#8B5CF6]" style={{ boxShadow: "0 0 12px rgba(139,92,246,0.3)" }}
-                animate={{ width: `${progress}%` }} transition={{ duration: 0.3 }} />
-            </div>
-          </motion.div>
-        )}
-
-        {/* ── DONE: Full results ── */}
-        {status === "done" && result && (
-          <motion.div key="results" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="space-y-0">
-            {/* Video info bar */}
-            <div className="flex items-center gap-3 px-5 py-2.5 bg-white/[0.02] border-b border-white/[0.06] flex-wrap">
-              <div className="flex items-center gap-1.5 text-[10px] text-white/40">
-                <CheckCircle2 className="w-3 h-3 text-[#22C55E]" /> Analysis Complete
-              </div>
-              <div className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-white/40">
-                <Clock className="w-3 h-3" /> {result.video_info.duration_s}s
-              </div>
-              <div className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-white/40">
-                <Video className="w-3 h-3" /> {result.video_info.resolution}
-              </div>
-              <div className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-white/40">
-                <BarChart3 className="w-3 h-3" /> {result.video_info.frames_analyzed} frames
-              </div>
-              <button onClick={reset} className="ml-auto text-[10px] text-[#8B5CF6]/70 hover:text-[#8B5CF6] transition-colors flex items-center gap-1">
-                <Upload className="w-3 h-3" /> New Video
+      {state.step === "selected" && (
+        <div className="p-5 flex flex-col md:flex-row gap-5 items-center">
+          <video src={state.url} className="w-full md:w-80 max-h-64 rounded-xl bg-black" controls playsInline />
+          <div className="min-w-0 flex-1 w-full">
+            <p className="text-sm text-white/90 truncate">{state.file.name}</p>
+            <p className="text-xs text-white/50 mt-1">{(state.file.size / 1024 / 1024).toFixed(1)} MB</p>
+            <div className="flex gap-2 mt-4">
+              <button
+                onClick={() => analyze(state.file)}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#7C3AED] text-white hover:bg-[#6D28D9] transition-colors"
+              >
+                <Play className="w-3.5 h-3.5" /> Analyse
+              </button>
+              <button
+                onClick={() => setState({ step: "empty" })}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-white/[0.06] text-white/70 hover:bg-white/10 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" /> Choose another
               </button>
             </div>
+          </div>
+        </div>
+      )}
 
-            {/* Score rings */}
-            <div className="px-5 py-5">
-              <div className="flex items-center justify-around flex-wrap gap-4">
-                <ScoreRing value={result.metrics.overall_score} color={metricColor(result.metrics.overall_score)} label="Overall" size={96} />
-                <ScoreRing value={result.metrics.eye_contact} color="#22C55E" label="Eye Contact" />
-                <ScoreRing value={result.metrics.posture_score} color="#8B5CF6" label="Posture" />
-                <ScoreRing value={result.metrics.head_stability} color="#4F8CFF" label="Stability" />
-                <ScoreRing value={result.metrics.facial_engagement} color="#F59E0B" label="Engagement" />
-              </div>
-            </div>
+      {state.step === "working" && (
+        <div role="status" className="flex flex-col items-center justify-center gap-4 p-10 min-h-[200px]">
+          <Loader2 className="w-8 h-8 text-[#A78BFA] animate-spin" />
+          <p className="text-sm text-white/80">
+            {state.uploaded < 1
+              ? `Uploading, ${Math.round(state.uploaded * 100)}%`
+              : "Analysing. This takes a few seconds per minute of video."}
+          </p>
+        </div>
+      )}
 
-            {/* Timeline sparklines */}
-            <div className="px-5 pb-4">
-              <p className="text-[10px] text-white/30 uppercase tracking-wider mb-3">Timeline</p>
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                {([
-                  { label: "Eye Contact", key: "eye_contact" as const, color: "#22C55E", icon: <Eye className="w-3 h-3" /> },
-                  { label: "Stability", key: "head_stability" as const, color: "#4F8CFF", icon: <Brain className="w-3 h-3" /> },
-                  { label: "Posture", key: "posture_score" as const, color: "#8B5CF6", icon: <PersonStanding className="w-3 h-3" /> },
-                  { label: "Engagement", key: "facial_engagement" as const, color: "#F59E0B", icon: <Smile className="w-3 h-3" /> },
-                  { label: "Attention", key: "attention_intensity" as const, color: "#EC4899", icon: <Activity className="w-3 h-3" /> },
-                ] as const).map(({ label, key, color, icon }) => (
-                  <div key={key} className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-2.5">
-                    <div className="flex items-center gap-1 mb-1.5">
-                      <span style={{ color }} className="opacity-70">{icon}</span>
-                      <span className="text-[10px] text-white/40">{label}</span>
-                      <span className="ml-auto text-[10px] font-semibold" style={{ color }}>{Math.round(result.metrics[key])}%</span>
-                    </div>
-                    <Sparkline data={result.timeline.map((t) => t[key])} color={color} height={24} />
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* AI Feedback */}
-            <div className="px-5 pb-5">
-              <p className="text-[10px] text-white/30 uppercase tracking-wider mb-3">Speaking Feedback</p>
-              <div className="space-y-2">
-                {generateFeedback(result.metrics).map((fb, i) => (
-                  <motion.div
-                    key={i}
-                    initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }}
-                    transition={{ delay: 0.1 * i, duration: 0.3 }}
-                    className={cn(
-                      "flex items-start gap-2 px-3 py-2 rounded-lg border text-xs",
-                      fb.severity === "good" ? "bg-[#22C55E]/5 border-[#22C55E]/15 text-[#22C55E]/80" :
-                      fb.severity === "warn" ? "bg-[#F59E0B]/5 border-[#F59E0B]/15 text-[#F59E0B]/80" :
-                                               "bg-[#EF4444]/5 border-[#EF4444]/15 text-[#EF4444]/80"
-                    )}
-                  >
-                    {fb.severity === "good" ? <CheckCircle2 className="w-3.5 h-3.5 mt-0.5 shrink-0" /> :
-                     fb.severity === "warn" ? <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" /> :
-                                              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />}
-                    {fb.text}
-                  </motion.div>
-                ))}
-              </div>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {state.step === "done" && (
+        <div className="p-5 space-y-5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/60">
+            <CheckCircle2 className="w-4 h-4 text-[#22C55E]" />
+            <span className="text-white/90 truncate max-w-[16rem]">{state.name}</span>
+            <span>
+              {formatDuration(state.result.info.duration_s)}, {state.result.info.resolution},{" "}
+              {state.result.info.frames_analyzed} frames checked, face visible in{" "}
+              {state.result.info.face_visible_pct}%
+            </span>
+            <span>Saved to history</span>
+            <button
+              onClick={() => setState({ step: "empty" })}
+              className="ml-auto text-[#A78BFA] hover:text-white transition-colors"
+            >
+              Analyse another
+            </button>
+          </div>
+          {state.result.info.truncated && (
+            <p className="text-xs text-[#F59E0B]">This video is long, so only the first 10 minutes were analysed.</p>
+          )}
+          <ScoreRow score={state.result.score} metrics={state.result.metrics} />
+          <ScoreChart
+            points={state.result.timeline.map((p) => ({ ...p, label: formatDuration(p.time) }))}
+            height={200}
+          />
+        </div>
+      )}
     </GlassCard>
+  );
+}
+
+export function ScoreRow({ score, metrics }: { score: number | null; metrics: MetricAverages }) {
+  return (
+    <dl className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      <div className="rounded-xl bg-white/[0.05] p-3 col-span-2 sm:col-span-1">
+        <dt className="text-xs text-white/60">Overall</dt>
+        <dd className="text-2xl font-bold text-white mt-1">{show(score)}</dd>
+      </div>
+      {SCORES.map(({ key, label, color }) => (
+        <div key={key} className="rounded-xl bg-white/[0.03] p-3">
+          <dt className="flex items-center gap-1.5 text-xs text-white/60">
+            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: color }} /> {label}
+          </dt>
+          <dd className="text-2xl font-semibold text-white/90 mt-1">{show(metrics[key])}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }

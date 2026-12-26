@@ -12,15 +12,15 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from dataclasses import dataclass
+from typing import Any
 
 logger = logging.getLogger("speakai.latency")
 
 
 @dataclass
 class LatencyTrace:
-    """Immutable record of session latency milestones (wall-clock seconds)."""
+    """Session latency milestones (wall-clock seconds, 0 = not reached yet)."""
 
     session_id: str = ""
 
@@ -30,8 +30,8 @@ class LatencyTrace:
     first_transcript: float = 0.0
     first_response: float = 0.0
 
-    def to_dict(self) -> Dict[str, Any]:
-        d: Dict[str, Any] = {
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
             "session_id": self.session_id,
         }
         # Only include milestones that have been recorded
@@ -44,9 +44,9 @@ class LatencyTrace:
         d["deltas"] = self.deltas()
         return d
 
-    def deltas(self) -> Dict[str, Optional[float]]:
+    def deltas(self) -> dict[str, float | None]:
         """Compute latency deltas between milestones (milliseconds)."""
-        def _delta(a: float, b: float) -> Optional[float]:
+        def _delta(a: float, b: float) -> float | None:
             if a > 0 and b > 0:
                 return round((b - a) * 1000, 1)
             return None
@@ -125,5 +125,5 @@ class LatencyTracer:
             f"join→response: {delta['join_to_first_response_ms']}ms)"
         )
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self) -> dict[str, Any]:
         return self._trace.to_dict()

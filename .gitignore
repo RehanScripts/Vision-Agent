@@ -23,8 +23,14 @@
 # misc
 .DS_Store
 *.pem
+
+# python
 __pycache__/
 *.pyc
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
 
 # debug
 npm-debug.log*
@@ -34,6 +40,7 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 
 # vercel
 .vercel

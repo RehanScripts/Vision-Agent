@@ -1,49 +1,22 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
 import { motion, useSpring, useTransform } from "framer-motion";
 
 interface AnimatedNumberProps {
   value: number;
+  /** Seconds. Live values need a short one to keep up. */
   duration?: number;
   className?: string;
-  suffix?: string;
-  prefix?: string;
 }
 
-export default function AnimatedNumber({
-  value,
-  duration = 1.5,
-  className = "",
-  suffix = "",
-  prefix = "",
-}: AnimatedNumberProps) {
+export default function AnimatedNumber({ value, duration = 1, className }: AnimatedNumberProps) {
   const spring = useSpring(0, { duration: duration * 1000, bounce: 0 });
-  const display = useTransform(spring, (current) => Math.round(current));
-  const [displayValue, setDisplayValue] = useState(0);
-  const ref = useRef(false);
+  const text = useTransform(spring, (v) => String(Math.round(v)));
 
   useEffect(() => {
-    if (!ref.current) {
-      ref.current = true;
-      spring.set(value);
-    } else {
-      spring.set(value);
-    }
+    spring.set(value);
   }, [spring, value]);
 
-  useEffect(() => {
-    const unsubscribe = display.on("change", (latest) => {
-      setDisplayValue(latest);
-    });
-    return unsubscribe;
-  }, [display]);
-
-  return (
-    <motion.span className={className}>
-      {prefix}
-      {displayValue}
-      {suffix}
-    </motion.span>
-  );
+  return <motion.span className={className}>{text}</motion.span>;
 }

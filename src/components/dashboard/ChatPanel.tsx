@@ -1,341 +1,135 @@
 "use client";
 
-import { motion, AnimatePresence } from "framer-motion";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { cn } from "@/lib/utils";
+import { useEffect, useRef, useState } from "react";
+import { MessageSquare, Mic, Send, Volume2 } from "lucide-react";
 import GlassCard from "@/components/ui/GlassCard";
-import {
-  MessageSquare,
-  Send,
-  Mic,
-  MicOff,
-  Bot,
-  User,
-  Volume2,
-} from "lucide-react";
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-export interface ChatMessageData {
-  id: string;
-  role: "user" | "assistant" | "system";
-  content: string;
-  timestamp: number;
-  source?: string; // "text" | "voice" | "llm" | "demo"
-}
-
-export interface TranscriptEntryData {
-  speaker: string;
-  text: string;
-  timestamp: number;
-  confidence: number;
-  is_final: boolean;
-}
-
-export interface ConversationStateData {
-  is_user_speaking: boolean;
-  is_agent_speaking: boolean;
-  turn_count: number;
-  last_user_speech: string;
-  last_agent_response: string;
-}
+import type { ChatMessage, ConversationState, TranscriptEntry } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 interface ChatPanelProps {
-  className?: string;
-  messages: ChatMessageData[];
-  transcript: TranscriptEntryData[];
-  conversationState: ConversationStateData | null;
-  onSendMessage: (text: string) => void;
-  sessionActive: boolean;
+  messages: ChatMessage[];
+  transcript: TranscriptEntry[];
+  conversation: ConversationState | null;
+  active: boolean;
+  onSend: (text: string) => void;
 }
 
-// ---------------------------------------------------------------------------
-// Component
-// ---------------------------------------------------------------------------
+const time = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-export default function ChatPanel({
-  className,
-  messages,
-  transcript,
-  conversationState,
-  onSendMessage,
-  sessionActive,
-}: ChatPanelProps) {
-  const [input, setInput] = useState("");
-  const [activeTab, setActiveTab] = useState<"chat" | "transcript">("chat");
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const transcriptEndRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+export default function ChatPanel({ messages, transcript, conversation, active, onSend }: ChatPanelProps) {
+  const [tab, setTab] = useState<"chat" | "transcript">("chat");
+  const [draft, setDraft] = useState("");
+  const listRef = useRef<HTMLDivElement>(null);
 
-  // Auto-scroll on new messages
+  // Follow new messages by scrolling the list only; scrollIntoView would move the whole page.
   useEffect(() => {
-    if (activeTab === "chat") {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [messages, activeTab]);
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
+  }, [messages, transcript, tab]);
 
-  useEffect(() => {
-    if (activeTab === "transcript") {
-      transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [transcript, activeTab]);
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!draft.trim()) return;
+    onSend(draft.trim());
+    setDraft("");
+  };
 
-  const handleSend = useCallback(() => {
-    const text = input.trim();
-    if (!text || !sessionActive) return;
-    onSendMessage(text);
-    setInput("");
-    inputRef.current?.focus();
-  }, [input, onSendMessage, sessionActive]);
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        handleSend();
-      }
-    },
-    [handleSend]
-  );
-
-  const isUserSpeaking = conversationState?.is_user_speaking ?? false;
-  const isAgentSpeaking = conversationState?.is_agent_speaking ?? false;
-  const turnCount = conversationState?.turn_count ?? 0;
-
-  // Filter out system messages for display
-  const displayMessages = messages.filter((m) => m.role !== "system");
+  const tabs = [
+    { id: "chat", label: "Chat", count: messages.length },
+    { id: "transcript", label: "Transcript", count: transcript.length },
+  ] as const;
 
   return (
-    <GlassCard className={cn("p-0 flex flex-col", className)} hover={false} glow="violet">
-      {/* Header */}
-      <div className="flex items-center justify-between p-4 border-b border-white/[0.06]">
-        <div className="flex items-center gap-2">
-          <MessageSquare className="w-4 h-4 text-[#8B5CF6]" />
-          <h3 className="text-sm font-semibold text-white/80">AI Communication</h3>
-        </div>
-        <div className="flex items-center gap-2">
-          {/* Speaking indicators */}
-          <AnimatePresence>
-            {isUserSpeaking && (
-              <motion.div
-                initial={{ opacity: 0, scale: 0.8 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.8 }}
-                className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#4F8CFF]/10 border border-[#4F8CFF]/20"
-              >
-                <Mic className="w-3 h-3 text-[#4F8CFF]" />
-                <span className="text-[10px] text-[#4F8CFF]">User speaking</span>
-              </motion.div>
+    <GlassCard className="flex flex-col h-[380px]" hover={false}>
+      <div className="flex items-center gap-1 px-5 pt-3 border-b border-white/[0.06]">
+        <MessageSquare className="w-4 h-4 text-[#8B5CF6] mr-2 mb-2" />
+        {tabs.map(({ id, label, count }) => (
+          <button
+            key={id}
+            onClick={() => setTab(id)}
+            aria-pressed={tab === id}
+            className={cn(
+              "px-3 pb-3 pt-1 text-sm font-medium border-b-2 -mb-px transition-colors",
+              tab === id
+                ? "text-white/90 border-[#8B5CF6]"
+                : "text-white/50 border-transparent hover:text-white/70",
             )}
-          </AnimatePresence>
-          <AnimatePresence>
-            {isAgentSpeaking && (
-              <motion.div
-                initial={{ opacity: 0, scale: 0.8 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.8 }}
-                className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#8B5CF6]/10 border border-[#8B5CF6]/20"
-              >
-                <Volume2 className="w-3 h-3 text-[#8B5CF6]" />
-                <span className="text-[10px] text-[#8B5CF6]">AI speaking</span>
-              </motion.div>
-            )}
-          </AnimatePresence>
-          {turnCount > 0 && (
-            <span className="text-[10px] text-white/30">
-              {turnCount} turn{turnCount !== 1 ? "s" : ""}
-            </span>
-          )}
-        </div>
+          >
+            {label} {count > 0 && <span className="text-xs text-white/40">{count}</span>}
+          </button>
+        ))}
+        <span className="ml-auto flex items-center gap-1.5 text-xs pb-2 text-white/60">
+          {conversation?.is_agent_speaking ? (
+            <>
+              <Volume2 className="w-3.5 h-3.5 text-[#8B5CF6]" /> Coach speaking
+            </>
+          ) : conversation?.is_user_speaking ? (
+            <>
+              <Mic className="w-3.5 h-3.5 text-[#4F8CFF]" /> You&apos;re speaking
+            </>
+          ) : null}
+        </span>
       </div>
 
-      {/* Tabs */}
-      <div className="flex border-b border-white/[0.06]">
-        <button
-          onClick={() => setActiveTab("chat")}
-          className={cn(
-            "flex-1 px-4 py-2 text-xs font-medium transition-colors",
-            activeTab === "chat"
-              ? "text-[#8B5CF6] border-b-2 border-[#8B5CF6]"
-              : "text-white/40 hover:text-white/60"
-          )}
-        >
-          Chat ({displayMessages.length})
-        </button>
-        <button
-          onClick={() => setActiveTab("transcript")}
-          className={cn(
-            "flex-1 px-4 py-2 text-xs font-medium transition-colors",
-            activeTab === "transcript"
-              ? "text-[#4F8CFF] border-b-2 border-[#4F8CFF]"
-              : "text-white/40 hover:text-white/60"
-          )}
-        >
-          Transcript ({transcript.length})
-        </button>
-      </div>
-
-      {/* Content area */}
-      <div className="flex-1 overflow-y-auto min-h-[200px] max-h-[400px]">
-        {activeTab === "chat" ? (
-          <div className="p-3 space-y-3">
-            {displayMessages.length === 0 ? (
-              <div className="flex flex-col items-center justify-center h-[180px] text-white/20">
-                <Bot className="w-8 h-8 mb-2 opacity-50" />
-                <p className="text-xs">
-                  {sessionActive
-                    ? "AI agent is listening. Type a message or speak..."
-                    : "Start a session to chat with the AI coach"}
-                </p>
+      <div ref={listRef} className="flex-1 overflow-y-auto p-4 space-y-3">
+        {tab === "chat" ? (
+          messages.length === 0 ? (
+            <Empty>{active ? "Say something, or type a question below." : "Your conversation with the coach appears here."}</Empty>
+          ) : (
+            messages.map((m) => (
+              <div key={m.id} className={cn("flex", m.role === "user" && "justify-end")}>
+                <div
+                  className={cn(
+                    "max-w-[85%] rounded-2xl px-3.5 py-2",
+                    m.role === "user" ? "bg-[#4F8CFF]/15 rounded-br-md" : "bg-white/[0.06] rounded-bl-md",
+                  )}
+                >
+                  <p className="text-sm text-white/90 leading-snug">{m.content}</p>
+                  <p className="text-[11px] text-white/40 mt-0.5">
+                    {m.role === "user" ? "You" : "Coach"}, {time(m.timestamp)}
+                    {m.source === "voice" && ", spoken"}
+                  </p>
+                </div>
               </div>
-            ) : (
-              displayMessages.map((msg) => (
-                <ChatBubble key={msg.id} message={msg} />
-              ))
-            )}
-            <div ref={messagesEndRef} />
-          </div>
+            ))
+          )
+        ) : transcript.length === 0 ? (
+          <Empty>{active ? "Waiting for speech…" : "Everything said in a session is written down here."}</Empty>
         ) : (
-          <div className="p-3 space-y-2">
-            {transcript.length === 0 ? (
-              <div className="flex flex-col items-center justify-center h-[180px] text-white/20">
-                <MicOff className="w-8 h-8 mb-2 opacity-50" />
-                <p className="text-xs">
-                  {sessionActive
-                    ? "Waiting for speech..."
-                    : "Start a session to see live transcript"}
-                </p>
-              </div>
-            ) : (
-              transcript.map((entry, i) => (
-                <TranscriptBubble key={`${entry.timestamp}-${i}`} entry={entry} />
-              ))
-            )}
-            <div ref={transcriptEndRef} />
-          </div>
+          transcript.map((entry, i) => (
+            <p key={`${entry.timestamp}-${i}`} className="text-sm text-white/80 leading-snug">
+              <span className={cn("font-medium mr-2", entry.speaker === "user" ? "text-[#4F8CFF]" : "text-[#A78BFA]")}>
+                {entry.speaker === "user" ? "You" : "Coach"}
+              </span>
+              {entry.text}
+            </p>
+          ))
         )}
       </div>
 
-      {/* Input area */}
-      <div className="p-3 border-t border-white/[0.06]">
-        <div className="flex items-center gap-2">
-          <input
-            ref={inputRef}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              sessionActive
-                ? "Type a message to the AI coach..."
-                : "Start a session first"
-            }
-            disabled={!sessionActive}
-            className="flex-1 bg-white/[0.04] border border-white/10 rounded-lg px-3 py-2 text-xs text-white/80 placeholder:text-white/20 focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/40 disabled:opacity-40 disabled:cursor-not-allowed"
-          />
-          <button
-            onClick={handleSend}
-            disabled={!sessionActive || !input.trim()}
-            className="p-2 rounded-lg bg-[#8B5CF6]/15 text-[#8B5CF6] border border-[#8B5CF6]/20 hover:bg-[#8B5CF6]/25 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
-          >
-            <Send className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
+      <form onSubmit={submit} className="flex gap-2 p-3 border-t border-white/[0.06]">
+        <input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          disabled={!active}
+          maxLength={2000}
+          aria-label="Message to the coach"
+          placeholder={active ? "Ask the coach something…" : "Start a session to chat"}
+          className="flex-1 min-w-0 bg-white/[0.04] border border-white/10 rounded-lg px-3 py-2 text-sm text-white/90 placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/40 disabled:opacity-50"
+        />
+        <button
+          type="submit"
+          disabled={!active || !draft.trim()}
+          aria-label="Send"
+          className="px-3 rounded-lg bg-[#8B5CF6]/20 text-[#A78BFA] hover:bg-[#8B5CF6]/30 transition-colors disabled:opacity-30"
+        >
+          <Send className="w-4 h-4" />
+        </button>
+      </form>
     </GlassCard>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Sub-components
-// ---------------------------------------------------------------------------
-
-function ChatBubble({ message }: { message: ChatMessageData }) {
-  const isUser = message.role === "user";
-  const isVoice = message.source === "voice";
-
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.3 }}
-      className={cn(
-        "flex gap-2",
-        isUser ? "flex-row-reverse" : "flex-row"
-      )}
-    >
-      {/* Avatar */}
-      <div
-        className={cn(
-          "flex-shrink-0 w-6 h-6 rounded-full flex items-center justify-center",
-          isUser
-            ? "bg-[#4F8CFF]/15 border border-[#4F8CFF]/20"
-            : "bg-[#8B5CF6]/15 border border-[#8B5CF6]/20"
-        )}
-      >
-        {isUser ? (
-          <User className="w-3 h-3 text-[#4F8CFF]" />
-        ) : (
-          <Bot className="w-3 h-3 text-[#8B5CF6]" />
-        )}
-      </div>
-
-      {/* Bubble */}
-      <div
-        className={cn(
-          "max-w-[80%] rounded-xl px-3 py-2",
-          isUser
-            ? "bg-[#4F8CFF]/10 border border-[#4F8CFF]/15"
-            : "bg-[#8B5CF6]/10 border border-[#8B5CF6]/15"
-        )}
-      >
-        <p className="text-xs text-white/80 leading-relaxed">{message.content}</p>
-        <div className="flex items-center gap-1.5 mt-1">
-          {isVoice && <Mic className="w-2.5 h-2.5 text-white/20" />}
-          <span className="text-[10px] text-white/20">
-            {new Date(message.timestamp * 1000).toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-            })}
-          </span>
-        </div>
-      </div>
-    </motion.div>
-  );
-}
-
-function TranscriptBubble({ entry }: { entry: TranscriptEntryData }) {
-  const isUser = entry.speaker === "user" || entry.speaker === "participant";
-
-  return (
-    <motion.div
-      initial={{ opacity: 0, x: isUser ? 10 : -10 }}
-      animate={{ opacity: 1, x: 0 }}
-      transition={{ duration: 0.2 }}
-      className={cn(
-        "flex items-start gap-2 text-xs",
-        !entry.is_final && "opacity-50"
-      )}
-    >
-      <span
-        className={cn(
-          "flex-shrink-0 text-[10px] font-medium uppercase tracking-wider",
-          isUser ? "text-[#4F8CFF]/60" : "text-[#8B5CF6]/60"
-        )}
-      >
-        {isUser ? "USER" : "AI"}
-      </span>
-      <span className="text-white/60 leading-relaxed">{entry.text}</span>
-      {!entry.is_final && (
-        <motion.span
-          animate={{ opacity: [0.3, 1, 0.3] }}
-          transition={{ duration: 1.5, repeat: Infinity }}
-          className="text-[10px] text-[#F59E0B]"
-        >
-          ...
-        </motion.span>
-      )}
-    </motion.div>
-  );
+function Empty({ children }: { children: React.ReactNode }) {
+  return <p className="text-xs text-white/50 text-center pt-16">{children}</p>;
 }

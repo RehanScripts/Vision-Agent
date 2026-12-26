@@ -1,249 +1,98 @@
 "use client";
 
-import { useState, useMemo } from "react";
-import { motion } from "framer-motion";
-import GlassCard from "@/components/ui/GlassCard";
+import { ArrowUpRight, BarChart3, CheckCircle2, TrendingDown, TrendingUp } from "lucide-react";
+import ScoreChart from "@/components/analytics/ScoreChart";
 import AnimatedNumber from "@/components/ui/AnimatedNumber";
 import Badge from "@/components/ui/Badge";
-import PerformanceChart from "@/components/analytics/PerformanceChart";
-import {
-  TrendingUp,
-  TrendingDown,
-  Eye,
-  Gauge,
-  MessageCircleWarning,
-  PersonStanding,
-  Sparkles,
-  Target,
-  Clock,
-  Award,
-  BarChart3,
-} from "lucide-react";
-import { computeAnalytics, AnalyticsOverview } from "@/lib/sessionStore";
-
-const container = {
-  hidden: {},
-  show: { transition: { staggerChildren: 0.08 } },
-};
-
-const fadeUp = {
-  hidden: { opacity: 0, y: 15 },
-  show: { opacity: 1, y: 0, transition: { duration: 0.5, ease: [0.25, 0.1, 0.25, 1] as const } },
-};
+import EmptyState from "@/components/ui/EmptyState";
+import GlassCard from "@/components/ui/GlassCard";
+import { computeAnalytics, insights } from "@/lib/analytics";
+import { show } from "@/lib/metrics";
+import { useSessions } from "@/lib/sessionStore";
 
 export default function AnalyticsPage() {
-  const [analytics] = useState<AnalyticsOverview | null>(() => computeAnalytics());
+  const sessions = useSessions();
+  if (sessions === null) return null; // hydrating
+  if (sessions.length === 0) {
+    return (
+      <EmptyState icon={BarChart3} title="Nothing to analyse yet">
+        Finish a practice session or analyse a recording to see how you&apos;re doing.
+      </EmptyState>
+    );
+  }
 
-  const statCards = useMemo(() => {
-    if (!analytics) return [];
-    return [
-      {
-        label: "Avg. WPM",
-        value: analytics.avgWPM,
-        icon: Gauge,
-        color: "#4F8CFF",
-      },
-      {
-        label: "Avg. Eye Contact",
-        value: analytics.avgEyeContact,
-        suffix: "%",
-        icon: Eye,
-        color: "#22C55E",
-      },
-      {
-        label: "Filler Words / Min",
-        value: analytics.avgFillerWords,
-        icon: MessageCircleWarning,
-        color: "#F59E0B",
-      },
-      {
-        label: "Posture Score",
-        value: analytics.avgPosture,
-        suffix: "%",
-        icon: PersonStanding,
-        color: "#8B5CF6",
-      },
-    ];
-  }, [analytics]);
-
-  const chartData = useMemo(() => {
-    if (!analytics || analytics.trend.length === 0) return undefined;
-    return analytics.trend.map((t) => ({
-      time: `Session ${t.index + 1}`,
-      wpm: t.wpm,
-      eyeContact: t.eyeContact,
-      posture: t.posture,
-    }));
-  }, [analytics]);
-
-  const hasSessions = analytics !== null && analytics.totalSessions > 0;
-  const scoreChangePositive = (analytics?.scoreChange ?? 0) >= 0;
-  const hoursTotal = analytics ? (analytics.totalMinutes / 60).toFixed(1) : "0";
+  const a = computeAnalytics(sessions);
+  const tiles = [
+    { label: "Pace", value: show(a.wpm), unit: "words per minute" },
+    { label: "Filler words", value: a.fillersPerMinute?.toFixed(1) ?? "–", unit: "per minute" },
+    { label: "Eye contact", value: show(a.eyeContact, "%"), unit: "average" },
+    { label: "Posture", value: show(a.posture, "%"), unit: "average" },
+  ];
 
   return (
-    <motion.div
-      variants={container}
-      initial="hidden"
-      animate="show"
-      className="space-y-6"
-    >
-      {/* Overall Score */}
-      <motion.div variants={fadeUp}>
-        <GlassCard className="p-8 text-center" hover={false} glow="blue">
-          <div className="flex flex-col items-center">
-            <div className="flex items-center gap-2 mb-3">
-              <Award className="w-5 h-5 text-[#4F8CFF]" />
-              <span className="text-xs font-semibold uppercase tracking-wider text-white/40">
-                Overall Performance Score
-              </span>
-            </div>
-            <div className="relative">
-              <AnimatedNumber
-                value={hasSessions ? analytics.avgScore : 0}
-                className="text-7xl font-bold bg-gradient-to-b from-white to-white/50 bg-clip-text text-transparent"
-              />
-              <span className="text-2xl font-bold text-white/30 ml-1">/100</span>
-            </div>
-            {hasSessions && analytics.scoreChange !== 0 && (
-              <div className="flex items-center gap-2 mt-3">
-                <Badge variant={scoreChangePositive ? "green" : "warning"} pulse>
-                  {scoreChangePositive ? (
-                    <TrendingUp className="w-3 h-3" />
-                  ) : (
-                    <TrendingDown className="w-3 h-3" />
-                  )}
-                  {scoreChangePositive ? "+" : ""}
-                  {analytics.scoreChange} from recent sessions
-                </Badge>
-              </div>
+    <div className="space-y-6">
+      {a.demoOnly && (
+        <p className="text-sm text-[#F59E0B]">
+          These are simulated numbers from the demo. They disappear from this page after your first real session.
+        </p>
+      )}
+
+      <GlassCard className="p-6 md:p-8 flex flex-col md:flex-row md:items-center gap-8" hover={false} glow="blue">
+        <div className="md:pr-8 md:border-r border-white/[0.08]">
+          <p className="text-sm text-white/60">Average score</p>
+          <p className="mt-1">
+            {a.score === null ? (
+              <span className="text-6xl font-bold text-white/30">–</span>
+            ) : (
+              <AnimatedNumber value={a.score} className="text-6xl font-bold text-white" />
             )}
-            <div className="flex items-center gap-6 mt-6 text-xs text-white/40">
-              <div className="flex items-center gap-1.5">
-                <Target className="w-3.5 h-3.5" />
-                <span>{analytics?.totalSessions ?? 0} sessions analyzed</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Clock className="w-3.5 h-3.5" />
-                <span>{hoursTotal} hours total</span>
-              </div>
-            </div>
-          </div>
-        </GlassCard>
-      </motion.div>
-
-      {/* No data state */}
-      {!hasSessions && (
-        <motion.div variants={fadeUp}>
-          <GlassCard className="p-12 text-center">
-            <BarChart3 className="w-8 h-8 text-white/20 mx-auto mb-4" />
-            <h3 className="text-sm font-medium text-white/50 mb-1">No analytics data yet</h3>
-            <p className="text-xs text-white/30">
-              Complete a practice session to see your performance analytics.
-            </p>
-          </GlassCard>
-        </motion.div>
-      )}
-
-      {/* Stat Cards */}
-      {hasSessions && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {statCards.map((stat) => (
-            <motion.div key={stat.label} variants={fadeUp}>
-              <GlassCard className="p-5">
-                <div className="flex items-start justify-between mb-3">
-                  <div
-                    className="w-10 h-10 rounded-xl flex items-center justify-center"
-                    style={{ backgroundColor: `${stat.color}15` }}
-                  >
-                    <stat.icon
-                      className="w-5 h-5"
-                      style={{ color: stat.color }}
-                    />
-                  </div>
-                </div>
-                <div className="flex items-baseline gap-1">
-                  <AnimatedNumber
-                    value={stat.value}
-                    className="text-3xl font-bold tracking-tight"
-                    suffix={stat.suffix}
-                  />
-                  {stat.suffix && (
-                    <span className="text-sm text-white/40 font-medium">
-                      {stat.suffix}
-                    </span>
-                  )}
-                </div>
-                <p className="text-sm text-white/50 mt-1">{stat.label}</p>
-              </GlassCard>
-            </motion.div>
-          ))}
+            <span className="text-xl text-white/40 ml-1">/ 100</span>
+          </p>
+          <p className="text-xs text-white/50 mt-2">
+            {a.sessionCount} {a.sessionCount === 1 ? "session" : "sessions"},{" "}
+            {a.totalMinutes < 1 ? "under a minute" : `${Math.round(a.totalMinutes)} min`} in total
+          </p>
+          {a.scoreChange !== null && a.scoreChange !== 0 && (
+            <Badge variant={a.scoreChange > 0 ? "green" : "warning"} className="mt-3">
+              {a.scoreChange > 0 ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
+              {a.scoreChange > 0 ? "Up" : "Down"} {Math.abs(a.scoreChange)} on your previous five
+            </Badge>
+          )}
         </div>
-      )}
-
-      {/* Performance Chart */}
-      {hasSessions && (
-        <motion.div variants={fadeUp}>
-          <PerformanceChart
-            data={chartData}
-            subtitle={`Across last ${analytics.trend.length} sessions`}
-          />
-        </motion.div>
-      )}
-
-      {/* AI Summary */}
-      {hasSessions && (
-        <motion.div variants={fadeUp}>
-          <GlassCard className="p-6" hover={false} glow="violet">
-            <div className="flex items-start gap-4">
-              <div className="flex-shrink-0 w-10 h-10 rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/20 flex items-center justify-center">
-                <Sparkles className="w-5 h-5 text-[#8B5CF6]" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-base font-semibold text-white/90 mb-2">
-                  AI Performance Summary
-                </h3>
-                <div className="space-y-3 text-sm text-white/50 leading-relaxed">
-                  <p>
-                    Based on <span className="text-white/80 font-medium">{analytics.totalSessions} sessions</span> totaling{" "}
-                    <span className="text-white/80 font-medium">{analytics.totalMinutes} minutes</span> of practice,
-                    your average score is <span className="text-white/80 font-medium">{analytics.avgScore}/100</span>.
-                  </p>
-                  {analytics.avgEyeContact >= 75 ? (
-                    <p>
-                      <span className="text-[#22C55E] font-medium">Strength:</span>{" "}
-                      Eye contact consistency is at {analytics.avgEyeContact}% — excellent engagement.
-                    </p>
-                  ) : (
-                    <p>
-                      <span className="text-[#F59E0B] font-medium">Area to improve:</span>{" "}
-                      Eye contact is at {analytics.avgEyeContact}%. Try focusing on looking into the camera more consistently.
-                    </p>
-                  )}
-                  {analytics.avgFillerWords <= 3 ? (
-                    <p>
-                      <span className="text-[#22C55E] font-medium">Strength:</span>{" "}
-                      Filler word usage is low at ~{analytics.avgFillerWords}/min. Great verbal control!
-                    </p>
-                  ) : (
-                    <p>
-                      <span className="text-[#F59E0B] font-medium">Area to improve:</span>{" "}
-                      Filler word usage is ~{analytics.avgFillerWords}/min. Try pausing instead of using fillers.
-                    </p>
-                  )}
-                  <p>
-                    <span className="text-[#8B5CF6] font-medium">Recommendation:</span>{" "}
-                    {analytics.avgWPM > 160
-                      ? "Your pace tends to run fast. Try slowing down by 10-15% for better clarity."
-                      : analytics.avgWPM < 110
-                        ? "Your pace is on the slower side. Try increasing energy and speaking with more momentum."
-                        : "Your speaking pace is in the optimal range. Keep up the consistent practice!"}
-                  </p>
-                </div>
-              </div>
+        <dl className="flex-1 grid grid-cols-2 lg:grid-cols-4 gap-6">
+          {tiles.map(({ label, value, unit }) => (
+            <div key={label}>
+              <dt className="text-sm text-white/60">{label}</dt>
+              <dd className="text-3xl font-semibold text-white/90 mt-1">{value}</dd>
+              <dd className="text-xs text-white/50">{unit}</dd>
             </div>
-          </GlassCard>
-        </motion.div>
-      )}
-    </motion.div>
+          ))}
+        </dl>
+      </GlassCard>
+
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        <GlassCard className="p-6 lg:col-span-3" hover={false}>
+          <h2 className="text-base font-semibold text-white/90 mb-4">Session by session</h2>
+          <ScoreChart
+            points={a.trend.map((s, i) => ({ ...s.metrics, label: `#${a.sessionCount - a.trend.length + i + 1}` }))}
+          />
+        </GlassCard>
+        <GlassCard className="p-6 lg:col-span-2" hover={false}>
+          <h2 className="text-base font-semibold text-white/90 mb-4">What to work on</h2>
+          <ul className="space-y-4">
+            {insights(a).map(({ kind, text }) => (
+              <li key={text} className="flex gap-3 text-sm text-white/75 leading-relaxed">
+                {kind === "strength" ? (
+                  <CheckCircle2 className="w-4 h-4 mt-0.5 text-[#22C55E] flex-shrink-0" aria-label="Strength" />
+                ) : (
+                  <ArrowUpRight className="w-4 h-4 mt-0.5 text-[#F59E0B] flex-shrink-0" aria-label="To improve" />
+                )}
+                {text}
+              </li>
+            ))}
+          </ul>
+        </GlassCard>
+      </div>
+    </div>
   );
 }

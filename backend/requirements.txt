@@ -1,23 +1,18 @@
-# Vision Agents SDK + Plugins (the AI agent that joins Stream Video calls)
-vision-agents[getstream,gemini,elevenlabs,ultralytics]
-
-# Web server — serves the frontend-facing WebSocket + REST
-fastapi[standard]
-uvicorn[standard]
-websockets
-
-# Environment
-python-dotenv
-pyjwt
+# Web server
+fastapi>=0.135,<1
+uvicorn[standard]>=0.38,<1
+python-multipart>=0.0.20
+python-dotenv>=1.1
+pyjwt>=2.10,<3
 certifi
 
-# Computer Vision (used inside SpeakingCoachProcessor for per-frame analysis)
-numpy
-mediapipe
-opencv-python-headless
+# Local video analysis
+numpy>=2,<3
+mediapipe>=0.10.30,<2
+av>=14.2,<17
 
-# PyAV — required by Vision Agents SDK for av.VideoFrame
-av
-
-# WebRTC — required by Vision Agents SDK edge transport
-aiortc
+# Live agent. Pinned exactly: this SDK breaks its API between minor releases,
+# and its plugins must match the core version.
+vision-agents==0.6.9
+vision-agents-plugins-getstream==0.6.9
+vision-agents-plugins-gemini==0.6.9

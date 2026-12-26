@@ -9,47 +9,49 @@ import {
   Eye,
   BarChart3,
   Zap,
-  Shield,
-  Globe,
+  PersonStanding,
+  Users,
+  Github,
 } from "lucide-react";
 import GradientBlobs from "@/components/background/GradientBlobs";
+import { REPO_URL } from "@/lib/config";
 
 const features = [
   {
     icon: Mic,
-    title: "Speech Analysis",
+    title: "A coach that talks back",
     description:
-      "Real-time WPM tracking and filler word detection powered by AI.",
+      "An AI agent joins your video call, listens and answers out loud through Gemini Live.",
   },
   {
     icon: Eye,
-    title: "Eye Contact Tracking",
+    title: "Eye contact and engagement",
     description:
-      "Computer vision monitors your gaze and engagement levels live.",
+      "MediaPipe reads gaze, head movement and expression from your camera, several times a second.",
   },
   {
-    icon: BarChart3,
-    title: "Deep Analytics",
+    icon: PersonStanding,
+    title: "Posture",
     description:
-      "Detailed performance breakdowns with session-over-session trends.",
+      "Shoulder level, head position and slouching, scored the same at any camera resolution.",
   },
   {
     icon: Zap,
-    title: "Instant Feedback",
+    title: "Pace and filler words",
     description:
-      "AI coach intervenes in real-time with actionable suggestions.",
+      "Words per minute without counting your pauses, plus every um, uh and you know.",
   },
   {
-    icon: Shield,
-    title: "Posture Detection",
+    icon: Users,
+    title: "Five scenarios",
     description:
-      "Body language analysis ensures confident and open presentation.",
+      "Face an interviewer, an investor, a committee chair or an attentive audience.",
   },
   {
-    icon: Globe,
-    title: "Multi-Scenario",
+    icon: BarChart3,
+    title: "Progress over time",
     description:
-      "Practice for interviews, pitches, MUN debates, and more.",
+      "Every session and uploaded recording is charted, so you can see what is improving.",
   },
 ];
 
@@ -90,17 +92,19 @@ export default function LandingPage() {
           </span>
         </div>
         <div className="flex items-center gap-4">
-          <Link
-            href="/dashboard"
-            className="px-4 py-2 text-sm font-medium text-white/60 hover:text-white transition-colors"
+          <a
+            href={REPO_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center gap-2 px-2 sm:px-4 py-2 text-sm font-medium text-white/70 hover:text-white transition-colors"
           >
-            Dashboard
-          </Link>
+            <Github className="w-4 h-4" /> GitHub
+          </a>
           <Link
             href="/dashboard"
             className="px-5 py-2 text-sm font-semibold rounded-xl bg-gradient-to-r from-[#4F8CFF] to-[#8B5CF6] text-white hover:opacity-90 transition-opacity shadow-lg shadow-[#4F8CFF]/20"
           >
-            Get Started
+            Open app
           </Link>
         </div>
       </motion.nav>
@@ -133,31 +137,25 @@ export default function LandingPage() {
             </span>
           </h1>
 
-          <p className="mt-6 text-lg md:text-xl text-white/40 max-w-2xl mx-auto leading-relaxed">
-            Real-time AI analysis of your speech patterns, eye contact, posture,
-            and delivery — helping you become an exceptional communicator.
+          <p className="mt-6 text-lg md:text-xl text-white/60 max-w-2xl mx-auto leading-relaxed">
+            Practise with an AI coach that joins your video call, listens, watches
+            and tells you what to change while you can still change it.
           </p>
 
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4 mt-10">
-            <Link href="/dashboard">
-              <motion.button
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.98 }}
-                className="flex items-center gap-2 px-8 py-3.5 text-sm font-semibold rounded-2xl bg-gradient-to-r from-[#4F8CFF] to-[#8B5CF6] text-white shadow-2xl shadow-[#4F8CFF]/20 hover:shadow-[#4F8CFF]/30 transition-shadow"
-              >
-                Start Free Session
+            <Link
+              href="/practice"
+              className="flex items-center gap-2 px-8 py-3.5 text-sm font-semibold rounded-2xl bg-gradient-to-r from-[#4F8CFF] to-[#8B5CF6] text-white shadow-2xl shadow-[#4F8CFF]/20 hover:shadow-[#4F8CFF]/30 transition-shadow"
+            >
+                Start practising
                 <ArrowRight className="w-4 h-4" />
-              </motion.button>
-            </Link>
-            <Link href="/analytics">
-              <motion.button
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.98 }}
-                className="flex items-center gap-2 px-8 py-3.5 text-sm font-medium rounded-2xl bg-white/[0.05] border border-white/[0.08] text-white/60 hover:text-white hover:bg-white/[0.08] transition-all"
-              >
-                View Analytics
-              </motion.button>
-            </Link>
+              </Link>
+            <Link
+              href="/dashboard?demo=1"
+              className="flex items-center gap-2 px-8 py-3.5 text-sm font-medium rounded-2xl bg-white/[0.05] border border-white/[0.08] text-white/60 hover:text-white hover:bg-white/[0.08] transition-all"
+            >
+                Watch the demo
+              </Link>
           </div>
         </motion.div>
 
@@ -188,14 +186,11 @@ export default function LandingPage() {
           className="text-center mb-16"
         >
           <h2 className="text-3xl md:text-4xl font-bold text-white/90">
-            Everything you need to{" "}
+            What it does while you{" "}
             <span className="bg-gradient-to-r from-[#4F8CFF] to-[#8B5CF6] bg-clip-text text-transparent">
-              present better
+              speak
             </span>
           </h2>
-          <p className="mt-4 text-white/40 max-w-xl mx-auto">
-            Comprehensive AI analysis across every dimension of public speaking.
-          </p>
         </motion.div>
 
         <motion.div
@@ -217,7 +212,7 @@ export default function LandingPage() {
               <h3 className="text-sm font-semibold text-white/80 mb-2">
                 {feature.title}
               </h3>
-              <p className="text-xs text-white/40 leading-relaxed">
+              <p className="text-sm text-white/60 leading-relaxed">
                 {feature.description}
               </p>
             </motion.div>
@@ -234,21 +229,18 @@ export default function LandingPage() {
           className="max-w-2xl mx-auto text-center p-12 rounded-3xl border border-white/[0.06] bg-white/[0.02] backdrop-blur-xl"
         >
           <h3 className="text-2xl md:text-3xl font-bold text-white/90 mb-4">
-            Ready to transform your speaking?
+            See it before you set it up
           </h3>
-          <p className="text-white/40 mb-8 text-sm">
-            Join thousands of professionals using SpeakAI to deliver
-            unforgettable presentations.
+          <p className="text-white/60 mb-8 text-sm">
+            The demo needs no account, camera or API keys. Neither does scoring
+            a recording of your own.
           </p>
-          <Link href="/dashboard">
-            <motion.button
-              whileHover={{ scale: 1.02 }}
-              whileTap={{ scale: 0.98 }}
+          <Link
+              href="/dashboard?demo=1"
               className="px-8 py-3.5 text-sm font-semibold rounded-2xl bg-gradient-to-r from-[#4F8CFF] to-[#8B5CF6] text-white shadow-2xl shadow-[#4F8CFF]/20"
             >
-              Start Your Free Trial
-            </motion.button>
-          </Link>
+              Watch the demo
+            </Link>
         </motion.div>
       </section>
     </div>

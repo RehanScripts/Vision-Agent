@@ -1,159 +1,95 @@
 """
 SpeakAI — Configuration
 
-Centralised settings from environment variables.
-All tuneable constants live here — zero magic numbers in other files.
+Every environment variable and tunable constant lives here.
+Values are read once, at import time, from the process environment or `.env`.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from dotenv import load_dotenv
 import certifi
+from dotenv import load_dotenv
 
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
 
 load_dotenv()
 
-# ── Bridge env-var naming: Gemini SDK reads GOOGLE_API_KEY ──────────────
-_gemini_key = os.getenv("GEMINI_API_KEY", "")
-if _gemini_key and not os.getenv("GOOGLE_API_KEY"):
-    os.environ["GOOGLE_API_KEY"] = _gemini_key
+_DEFAULT_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
 
 
-# ---------------------------------------------------------------------------
-# Server
-# ---------------------------------------------------------------------------
+def _env(name: str, default: str = "") -> str:
+    # `.env` templates leave keys blank, so an empty value means "use the default".
+    return os.getenv(name, "").strip() or default
+
 
 @dataclass(frozen=True)
 class ServerConfig:
-    host: str = os.getenv("HOST", "0.0.0.0")
-    port: int = int(os.getenv("PORT", "8080"))
-    cors_origins: tuple[str, ...] = (
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:3001",
+    host: str = field(default_factory=lambda: _env("HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: int(_env("PORT", "8080")))
+    cors_origins: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            origin.strip().rstrip("/")
+            for origin in _env("CORS_ORIGINS", _DEFAULT_ORIGINS).split(",")
+            if origin.strip()
+        )
     )
 
 
-# ---------------------------------------------------------------------------
-# Stream + SDK keys
-# ---------------------------------------------------------------------------
-
 @dataclass(frozen=True)
-class SDKConfig:
-    """API keys and SDK tuning knobs."""
-    stream_api_key: str = os.getenv("STREAM_API_KEY", "")
-    stream_api_secret: str = os.getenv("STREAM_API_SECRET", "")
-    gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
-    elevenlabs_api_key: str = os.getenv("ELEVENLABS_API_KEY", "")
+class LiveConfig:
+    """Everything the live agent needs. Demo mode and uploads need none of it."""
 
-    # FPS sent to Gemini Realtime for multimodal video understanding
-    llm_fps: int = 5
-    # CV fallback FPS (only if SDK unavailable)
-    fallback_cv_fps: float = 10.0
+    stream_api_key: str = field(default_factory=lambda: _env("STREAM_API_KEY"))
+    stream_api_secret: str = field(default_factory=lambda: _env("STREAM_API_SECRET"))
+    gemini_api_key: str = field(default_factory=lambda: _env("GEMINI_API_KEY"))
+    # Google retires Live models every few months, so the ID is configurable.
+    # https://ai.google.dev/gemini-api/docs/deprecations
+    gemini_model: str = field(
+        default_factory=lambda: _env("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+    )
+    # Frames per second sent to Gemini. Local analysis runs at `ANALYSIS_FPS`.
+    gemini_fps: int = 1
+    temperature: float = 0.6
+    join_timeout_s: float = 30.0
+    # Leave the call when the agent has been alone in it for this long.
+    idle_timeout_s: float = 60.0
 
     @property
-    def has_all_keys(self) -> bool:
-        return all([
-            self.stream_api_key,
-            self.stream_api_secret,
-            self.gemini_api_key,
-            self.elevenlabs_api_key,
-        ])
+    def missing_keys(self) -> list[str]:
+        required = {
+            "STREAM_API_KEY": self.stream_api_key,
+            "STREAM_API_SECRET": self.stream_api_secret,
+            "GEMINI_API_KEY": self.gemini_api_key,
+        }
+        return [name for name, value in required.items() if not value]
+
+    @property
+    def available(self) -> bool:
+        return not self.missing_keys
 
 
-# ---------------------------------------------------------------------------
-# Processing tunables
-# ---------------------------------------------------------------------------
+# ── Local analysis ──────────────────────────────────────────────────────────
+ANALYSIS_FPS = 5            # MediaPipe passes per second on a live track
+METRICS_INTERVAL_S = 0.2    # how often metrics are pushed to the browser
+STATUS_INTERVAL_S = 1.0     # how often diagnostics are pushed to the browser
 
-@dataclass(frozen=True)
-class ProcessingConfig:
-    # Coaching reasoning cooldown (seconds between LLM reasoning calls)
-    reasoning_cooldown: float = 0.6  # ⚡ Was 0.8 — faster coaching cadence
-    # Hard timeout for a single LLM reasoning call
-    reasoning_timeout: float = 1.2  # ⚡ Was 1.5 — fail fast, fallback fast
-    # Threshold-feedback cooldown
-    feedback_cooldown: float = 0.8  # ⚡ Was 1.0
-    # Status broadcast interval
-    status_broadcast_interval: float = 1.0
-    # Frame processing FPS for the SpeakingCoachProcessor
-    processor_fps: int = 10
+# ── Coaching cadence ────────────────────────────────────────────────────────
+FEEDBACK_COOLDOWN_S = 6.0           # minimum gap between any two feedback cards
+FEEDBACK_REPEAT_COOLDOWN_S = 25.0   # minimum gap before the same card repeats
+NUDGE_SILENCE_S = 12.0              # quiet time before the coach speaks up unasked
+NUDGE_COOLDOWN_S = 30.0             # minimum gap between unprompted remarks
+TURN_SILENCE_MS = 1500              # pause that ends a turn when interruptions are on
+TURN_SILENCE_UNINTERRUPTED_MS = 3000  # ...and when they are off
 
+# ── Uploads ─────────────────────────────────────────────────────────────────
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+UPLOAD_ANALYSIS_FPS = 3
+MAX_UPLOAD_DURATION_S = 10 * 60     # only the first ten minutes are analysed
 
-# ---------------------------------------------------------------------------
-# Conversation / Communication tunables
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class ConversationConfig:
-    # Max conversation history entries to keep in context
-    max_context_messages: int = 20  # ⚡ Was 30 — smaller context = faster prompt
-    # Silence threshold (seconds) before agent proactively speaks
-    silence_prompt_timeout: float = 6.0
-    # Min silence (seconds) before agent responds (avoids interruptions)
-    response_delay: float = 0.05  # ⚡ Was 0.15 — near-instant response start
-    # Voice debounce (seconds) — how long to wait for speech to stabilize
-    voice_debounce_seconds: float = 0.15  # ⚡ Fast turn detection
-    # Max tokens for conversation context sent to LLM
-    max_context_tokens: int = 800  # ⚡ Was 1024 — shorter prompt = faster inference
-    # Audio chunk size for speech processing (ms)
-    audio_chunk_ms: int = 60
-    # VAD (Voice Activity Detection) sensitivity 0.0–1.0
-    vad_sensitivity: float = 0.6
-    # Enable proactive agent (agent speaks without being asked)
-    proactive_mode: bool = True
-    # Hard timeout for a single LLM conversation call (seconds)
-    llm_timeout: float = 5.0  # Realtime LLM can take longer than non-streaming
-    # Context window: how many recent messages to include in LLM prompt
-    context_window: int = 4  # ⚡ Fewer messages = faster prompt
-    # System prompt for conversation mode
-    system_prompt: str = (
-        "You are SpeakAI, a real-time communication coach in a live video call. "
-        "You observe the speaker's body language, facial expressions, posture, and speech. "
-        "Provide instant coaching, answer questions, and converse naturally. "
-        "Be brief (≤20 words per response), encouraging, and actionable. "
-        "If the user asks a question, answer immediately. "
-        "If you notice something about their presentation, offer a quick tip."
-    )
-
-
-# ---------------------------------------------------------------------------
-# Performance / Latency Optimization
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class PerformanceConfig:
-    """Latency optimization settings."""
-    # Pre-warm LLM connection on agent join (eliminates cold-start)
-    pre_warm_llm: bool = True
-    # Pre-warm TTS connection on agent join
-    pre_warm_tts: bool = True
-    # ElevenLabs streaming latency optimization level (0-4, 4=max)
-    tts_optimize_streaming_latency: int = 4
-    # Use ElevenLabs turbo model
-    tts_model: str = "eleven_turbo_v2_5"
-    # ElevenLabs output format — raw PCM avoids decode overhead
-    tts_output_format: str = "pcm_16000"
-    # Gemini model — flash-lite is fastest available
-    llm_model: str = "gemini-2.0-flash-live-001"
-    # Gemini temperature — lower = faster, more deterministic
-    llm_temperature: float = 0.3
-    # Target latencies (for dashboard display)
-    join_target_ms: int = 500
-    transport_target_ms: int = 30
-    e2e_response_target_ms: int = 1500
-
-
-# ---------------------------------------------------------------------------
-# Singletons
-# ---------------------------------------------------------------------------
 
 server_cfg = ServerConfig()
-sdk_cfg = SDKConfig()
-processing_cfg = ProcessingConfig()
-conversation_cfg = ConversationConfig()
-performance_cfg = PerformanceConfig()
+live_cfg = LiveConfig()

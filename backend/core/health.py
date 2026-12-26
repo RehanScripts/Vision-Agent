@@ -1,270 +1,76 @@
 """
-SpeakAI — Health Checks & Freshness Validation (Policy Layer)
+SpeakAI — Session Policy
 
-Implements the PolicyLayer protocol.
-All gating decisions live here — the service layer never decides
-what mode it's in; it asks this module.
+The one place that decides what a live session can currently do. The service
+reports raw signals (a frame arrived, audio arrived, the model connected) and
+asks this module for the resulting mode and state. Nothing is ever *assumed*
+healthy: a channel counts only while data is actually arriving on it.
 """
 
 from __future__ import annotations
 
-import logging
 import time
-from typing import Any, Dict, Optional
+from collections.abc import Callable
 
-from .models import SpeakingMetrics
-from .state_machine import SessionState, SessionMode
+from .state_machine import SessionMode, SessionState
 
-logger = logging.getLogger("speakai.health")
+STALE_AFTER_S = 8.0
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
-# Max age (seconds) for metrics to be considered "fresh"
-FRESHNESS_MAX_AGE_S: float = 5.0
-
-# Max age (seconds) before video frames are considered stale
-VIDEO_STALE_TIMEOUT_S: float = 8.0
-
-# Minimum confidence to trust a transcript
-TRANSCRIPT_CONFIDENCE_THRESHOLD: float = 0.3
-
-# Sources that represent real visual data (not fallback)
-_REAL_VISUAL_SOURCES = frozenset({"sdk", "mediapipe"})
-
-# Sources that must NOT be treated as live data
-# Note: "audio_only" is NOT synthetic — it represents real live audio-derived data
-_SYNTHETIC_SOURCES = frozenset({
-    "simulated", "live_estimation", "no_mediapipe", "unknown",
-})
-
-
-# ---------------------------------------------------------------------------
-# Health Check Result
-# ---------------------------------------------------------------------------
-
-class HealthStatus:
-    """Snapshot of system health at a point in time."""
-
-    __slots__ = ("video", "audio", "model", "checked_at")
-
-    def __init__(
-        self,
-        video: bool = False,
-        audio: bool = False,
-        model: bool = False,
-    ) -> None:
-        self.video = video
-        self.audio = audio
-        self.model = model
-        self.checked_at = time.time()
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "video": self.video,
-            "audio": self.audio,
-            "model": self.model,
-            "checked_at": self.checked_at,
-        }
-
-    @property
-    def all_healthy(self) -> bool:
-        return self.video and self.audio and self.model
-
-    @property
-    def any_healthy(self) -> bool:
-        return self.video or self.audio or self.model
-
-
-# ---------------------------------------------------------------------------
-# Session Policy (implements PolicyLayer)
-# ---------------------------------------------------------------------------
 
 class SessionPolicy:
-    """
-    Centralised policy engine.  Answers:
-      • What mode are we in?
-      • Are metrics fresh enough to act on?
-      • Should we forward metrics to the frontend?
-      • What state should the session be in?
-
-    The service layer supplies raw signals; this module makes decisions.
-    """
-
     def __init__(
         self,
-        freshness_max_age: float = FRESHNESS_MAX_AGE_S,
-        video_stale_timeout: float = VIDEO_STALE_TIMEOUT_S,
+        stale_after_s: float = STALE_AFTER_S,
+        clock: Callable[[], float] = time.time,
     ) -> None:
-        self._freshness_max_age = freshness_max_age
-        self._video_stale_timeout = video_stale_timeout
+        self._stale_after_s = stale_after_s
+        self._clock = clock
+        self._last_frame_at = 0.0
+        self._last_audio_at = 0.0
+        self._model_connected = False
 
-        # Raw signals — set by the service layer
-        self._frames_processed: int = 0
-        self._last_frame_time: float = 0.0
-        self._audio_active: bool = False
-        self._model_active: bool = False
-        self._agent_joined: bool = False
+    # ── Signals ─────────────────────────────────────────────────────────
 
-        self._last_health: Optional[HealthStatus] = None
+    def report_frame(self) -> None:
+        self._last_frame_at = self._clock()
 
-    # ── Signal setters (called by service layer) ────────────────────────
+    def report_audio(self) -> None:
+        self._last_audio_at = self._clock()
 
-    def report_frame(self, timestamp: float | None = None) -> None:
-        """Called every time a real video frame is processed."""
-        self._frames_processed += 1
-        self._last_frame_time = timestamp or time.time()
+    def report_model(self, connected: bool) -> None:
+        self._model_connected = connected
 
-    def report_audio_state(self, active: bool) -> None:
-        self._audio_active = active
+    # ── Decisions ───────────────────────────────────────────────────────
 
-    def report_model_state(self, active: bool) -> None:
-        self._model_active = active
+    def _fresh(self, at: float) -> bool:
+        return at > 0 and self._clock() - at < self._stale_after_s
 
-    def report_agent_joined(self, joined: bool) -> None:
-        self._agent_joined = joined
+    def health(self) -> dict[str, bool]:
+        return {
+            "video": self._fresh(self._last_frame_at),
+            "audio": self._fresh(self._last_audio_at),
+            "model": self._model_connected,
+        }
 
-    # ── Health checks ───────────────────────────────────────────────────
-
-    def check_health(self) -> HealthStatus:
-        """
-        Run all health checks.  Returns a HealthStatus snapshot.
-        """
-        now = time.time()
-
-        video_ok = (
-            self._frames_processed > 0
-            and (now - self._last_frame_time) < self._video_stale_timeout
-        )
-
-        health = HealthStatus(
-            video=video_ok,
-            audio=self._audio_active,
-            model=self._model_active and self._agent_joined,
-        )
-        self._last_health = health
-        return health
-
-    # ── Mode determination ──────────────────────────────────────────────
-
-    def determine_mode(self) -> SessionMode:
-        """
-        Derive operating mode from latest health check.
-        NEVER silently upgrades to multimodal — all three checks must pass.
-        """
-        health = self.check_health()
-
-        if health.all_healthy:
+    def mode(self) -> SessionMode:
+        health = self.health()
+        if not health["model"]:
+            return SessionMode.UNAVAILABLE
+        if health["video"] and health["audio"]:
             return SessionMode.MULTIMODAL
-
-        if health.audio and health.model:
+        if health["audio"]:
             return SessionMode.AUDIO_ONLY
-
+        if health["video"]:
+            return SessionMode.VIDEO_ONLY
         return SessionMode.UNAVAILABLE
 
-    # ── Freshness validation ────────────────────────────────────────────
-
-    def validate_freshness(self, metrics: SpeakingMetrics) -> bool:
-        """
-        True only when metrics are:
-          1. Recent (within freshness window)
-          2. From a real source (not simulated/fallback)
-        """
-        if metrics.timestamp <= 0:
-            return False
-
-        age = time.time() - metrics.timestamp
-        if age > self._freshness_max_age:
-            return False
-
-        source = (metrics.source or "").lower()
-        if source in _SYNTHETIC_SOURCES:
-            return False
-
-        return True
-
-    def validate_visual_freshness(self, metrics: SpeakingMetrics) -> bool:
-        """
-        Stricter check: metrics must be from a real visual source.
-        Used before making any claim about the user's body language.
-        """
-        if not self.validate_freshness(metrics):
-            return False
-
-        source = (metrics.source or "").lower()
-        return source in _REAL_VISUAL_SOURCES
-
-    # ── Emit gating ────────────────────────────────────────────────────
-
-    def should_emit_metrics(self, metrics: SpeakingMetrics) -> bool:
-        """
-        Metrics are forwarded to the frontend ONLY when:
-          • They have a valid timestamp
-          • The session health supports the mode of data they represent
-
-        Audio-only metrics (WPM, fillers) are allowed in audio-only mode.
-        Visual metrics require multimodal mode.
-        """
-        if metrics.timestamp <= 0:
-            return False
-
-        mode = self.determine_mode()
-
-        source = (metrics.source or "").lower()
-
-        # In multimodal mode, all real metrics are valid
-        if mode == SessionMode.MULTIMODAL and source in _REAL_VISUAL_SOURCES:
-            return True
-
-        # In audio-only mode, only audio-derived metrics are valid
-        if mode == SessionMode.AUDIO_ONLY:
-            # We allow metrics that explicitly carry audio-derived data
-            # but visual fields must be zero (enforced at emission)
-            return True
-
-        return False
-
-    # ── State determination ─────────────────────────────────────────────
-
-    def determine_state(self) -> SessionState:
-        """
-        Recommend session state based on current health.
-        The state machine enforces legality of transitions.
-        """
-        health = self.check_health()
-
-        if health.all_healthy:
+    def recommended_state(self, current: SessionState) -> SessionState:
+        """READY → ACTIVE once everything flows; ACTIVE ↔ DEGRADED after that."""
+        if current in (SessionState.INIT, SessionState.FAILED):
+            return current
+        health = self.health()
+        if all(health.values()):
             return SessionState.ACTIVE
-
-        if health.any_healthy:
-            return SessionState.DEGRADED
-
-        if self._agent_joined:
-            return SessionState.READY
-
-        return SessionState.INIT
-
-    # ── Diagnostics ─────────────────────────────────────────────────────
-
-    @property
-    def frames_processed(self) -> int:
-        return self._frames_processed
-
-    @property
-    def last_health(self) -> Optional[HealthStatus]:
-        return self._last_health
-
-    def diagnostics(self) -> Dict[str, Any]:
-        """Full diagnostic snapshot for system_status messages."""
-        health = self.check_health()
-        return {
-            "health": health.to_dict(),
-            "mode": self.determine_mode().value,
-            "recommended_state": self.determine_state().value,
-            "frames_processed": self._frames_processed,
-            "last_frame_age_s": round(time.time() - self._last_frame_time, 2) if self._last_frame_time > 0 else None,
-            "audio_active": self._audio_active,
-            "model_active": self._model_active,
-            "agent_joined": self._agent_joined,
-        }
+        if current is SessionState.READY and not (health["video"] or health["audio"]):
+            return SessionState.READY  # joined, still waiting for the first media
+        return SessionState.DEGRADED

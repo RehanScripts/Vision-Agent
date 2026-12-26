@@ -1,184 +1,159 @@
 /**
- * SpeakAI — Session Store
+ * Finished sessions and settings, kept in this browser's localStorage.
  *
- * localStorage-backed persistence for completed sessions.
- * Keeps the last 100 sessions.  All data is typed and serializable.
+ * Reads go through `useSessions` / `useSettings`, which render the empty state
+ * on the server and fill in on the client, so hydration always matches.
  */
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
+import { useSyncExternalStore } from "react";
+import { DEFAULT_SCENARIO, findScenario } from "./scenarios";
 
-export interface SessionMetricsSnapshot {
-  eye_contact: number;
-  head_stability: number;
-  posture_score: number;
-  facial_engagement: number;
-  attention_intensity: number;
-  filler_words: number;
-  words_per_minute: number;
+// ── Types ───────────────────────────────────────────────────────────────────
+
+/** Averages over a session. null = it couldn't be measured, which is not 0. */
+export interface MetricAverages {
+  eye_contact: number | null;
+  head_stability: number | null;
+  posture_score: number | null;
+  facial_engagement: number | null;
+  words_per_minute: number | null;
 }
+
+export interface TimelinePoint extends MetricAverages {
+  /** Seconds since the start. */
+  time: number;
+}
+
+export type SessionSource = "live" | "demo" | "upload";
 
 export interface StoredSession {
   id: string;
   title: string;
-  type: string; // "Interview" | "Pitch" | "MUN Debate" | "Presentation" | "Free Practice"
-  date: string; // ISO date string
+  scenario: string | null;
+  source: SessionSource;
+  /** ISO timestamp of when it was saved. */
+  date: string;
   durationSeconds: number;
-  score: number; // 0-100 overall composite
-  metrics: SessionMetricsSnapshot;
-  /** Timeline snapshots taken every 30s during a session */
-  timeline: Array<{ time: number; metrics: SessionMetricsSnapshot }>;
+  /** 0–100, or null if the camera never saw a face. */
+  score: number | null;
+  metrics: MetricAverages;
+  /** Total for the session. null for uploads, which have no transcript. */
+  fillerWords: number | null;
+  timeline: TimelinePoint[];
 }
 
 export interface UserSettings {
-  cameraPreview: boolean;
+  cameraOnJoin: boolean;
   interruptions: boolean;
-  darkMode: boolean;
-  sessionType: string;
+  scenario: string;
 }
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+export const DEFAULT_SETTINGS: UserSettings = {
+  cameraOnJoin: true,
+  interruptions: true,
+  scenario: DEFAULT_SCENARIO.name,
+};
 
-const SESSIONS_KEY = "speakai_sessions";
-const SETTINGS_KEY = "speakai_settings";
+// ── Storage ─────────────────────────────────────────────────────────────────
+
+const SESSIONS_KEY = "speakai_sessions_v2";
+const SETTINGS_KEY = "speakai_settings_v2";
 const MAX_SESSIONS = 100;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const listeners = new Set<() => void>();
+const cache = new Map<string, { raw: string | null; value: unknown }>();
 
-function readJSON<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
+/** Returns the same object until the stored text changes, as React requires. */
+function read<T>(key: string, parse: (value: unknown) => T): T {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    raw = localStorage.getItem(key);
   } catch {
-    return fallback;
+    // storage is blocked, e.g. by a privacy setting
+  }
+  const hit = cache.get(key);
+  if (hit && hit.raw === raw) return hit.value as T;
+
+  let parsed: unknown = null;
+  try {
+    parsed = raw ? JSON.parse(raw) : null;
+  } catch {
+    // damaged entry: treat it as empty
+  }
+  const value = parse(parsed);
+  cache.set(key, { raw, value });
+  return value;
+}
+
+/** Returns false if the browser refused, e.g. because storage is full. */
+function write(key: string, value: unknown): boolean {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    listeners.forEach((notify) => notify());
   }
 }
 
-function writeJSON<T>(key: string, data: T): void {
-  if (typeof window === "undefined") return;
-  try {
-    localStorage.setItem(key, JSON.stringify(data));
-  } catch {
-    // quota exceeded — silently ignore
-  }
+function subscribe(notify: () => void): () => void {
+  listeners.add(notify);
+  window.addEventListener("storage", notify); // other tabs
+  return () => {
+    listeners.delete(notify);
+    window.removeEventListener("storage", notify);
+  };
 }
 
-// ---------------------------------------------------------------------------
-// Session CRUD
-// ---------------------------------------------------------------------------
+// ── Sessions ────────────────────────────────────────────────────────────────
+
+const NO_SESSIONS: StoredSession[] = [];
 
 export function getSessions(): StoredSession[] {
-  return readJSON<StoredSession[]>(SESSIONS_KEY, []);
+  return read(SESSIONS_KEY, (v) => (Array.isArray(v) ? (v as StoredSession[]) : NO_SESSIONS));
 }
 
-export function addSession(session: StoredSession): void {
-  const sessions = getSessions();
-  sessions.unshift(session); // newest first
-  writeJSON(SESSIONS_KEY, sessions.slice(0, MAX_SESSIONS));
+export function addSession(session: Omit<StoredSession, "id" | "date">): void {
+  const saved: StoredSession = {
+    ...session,
+    // crypto.randomUUID only exists on https and localhost
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    date: new Date().toISOString(),
+  };
+  let sessions = [saved, ...getSessions()].slice(0, MAX_SESSIONS);
+  // Storage full: make room by dropping the oldest until it fits.
+  while (!write(SESSIONS_KEY, sessions) && sessions.length > 1) {
+    sessions = sessions.slice(0, Math.floor(sessions.length / 2));
+  }
+}
+
+export function deleteSession(id: string): void {
+  write(SESSIONS_KEY, getSessions().filter((s) => s.id !== id));
 }
 
 export function clearSessions(): void {
-  writeJSON(SESSIONS_KEY, []);
+  write(SESSIONS_KEY, []);
 }
 
-// ---------------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------------
+/** null while rendering on the server or hydrating. */
+export function useSessions(): StoredSession[] | null {
+  return useSyncExternalStore(subscribe, getSessions, () => null);
+}
 
-export const DEFAULT_SETTINGS: UserSettings = {
-  cameraPreview: true,
-  interruptions: true,
-  darkMode: true,
-  sessionType: "Interview",
-};
+// ── Settings ────────────────────────────────────────────────────────────────
 
 export function getSettings(): UserSettings {
-  return readJSON<UserSettings>(SETTINGS_KEY, DEFAULT_SETTINGS);
+  return read(SETTINGS_KEY, (v) => {
+    const stored = { ...DEFAULT_SETTINGS, ...(v as Partial<UserSettings> | null) };
+    return findScenario(stored.scenario) ? stored : { ...stored, scenario: DEFAULT_SCENARIO.name };
+  });
 }
 
 export function saveSettings(settings: UserSettings): void {
-  writeJSON(SETTINGS_KEY, settings);
+  write(SETTINGS_KEY, settings);
 }
 
-// ---------------------------------------------------------------------------
-// Computed analytics from stored sessions
-// ---------------------------------------------------------------------------
-
-export interface AnalyticsOverview {
-  totalSessions: number;
-  totalMinutes: number;
-  avgScore: number;
-  avgWPM: number;
-  avgEyeContact: number;
-  avgFillerWords: number;
-  avgPosture: number;
-  scoreChange: number; // compared to previous 5 sessions
-  /** Per-metric trend: last 10 sessions */
-  trend: Array<{
-    index: number;
-    wpm: number;
-    eyeContact: number;
-    posture: number;
-    score: number;
-  }>;
-}
-
-export function computeAnalytics(): AnalyticsOverview {
-  const sessions = getSessions();
-  const n = sessions.length;
-
-  if (n === 0) {
-    return {
-      totalSessions: 0,
-      totalMinutes: 0,
-      avgScore: 0,
-      avgWPM: 0,
-      avgEyeContact: 0,
-      avgFillerWords: 0,
-      avgPosture: 0,
-      scoreChange: 0,
-      trend: [],
-    };
-  }
-
-  const totalMinutes = Math.round(
-    sessions.reduce((s, x) => s + x.durationSeconds, 0) / 60
-  );
-  const avg = (arr: number[]) =>
-    arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
-
-  const scores = sessions.map((s) => s.score);
-  const recentScores = scores.slice(0, 5);
-  const olderScores = scores.slice(5, 10);
-
-  const scoreChange =
-    olderScores.length > 0 ? avg(recentScores) - avg(olderScores) : 0;
-
-  // Build trend from last 10 sessions (reversed so oldest first)
-  const last10 = sessions.slice(0, 10).reverse();
-  const trend = last10.map((s, i) => ({
-    index: i,
-    wpm: s.metrics.words_per_minute,
-    eyeContact: Math.round(s.metrics.eye_contact),
-    posture: Math.round(s.metrics.posture_score),
-    score: s.score,
-  }));
-
-  return {
-    totalSessions: n,
-    totalMinutes,
-    avgScore: avg(scores),
-    avgWPM: avg(sessions.map((s) => s.metrics.words_per_minute)),
-    avgEyeContact: avg(sessions.map((s) => Math.round(s.metrics.eye_contact))),
-    avgFillerWords: avg(sessions.map((s) => s.metrics.filler_words)),
-    avgPosture: avg(sessions.map((s) => Math.round(s.metrics.posture_score))),
-    scoreChange,
-    trend,
-  };
+export function useSettings(): UserSettings {
+  return useSyncExternalStore(subscribe, getSettings, () => DEFAULT_SETTINGS);
 }

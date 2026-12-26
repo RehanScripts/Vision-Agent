@@ -1,546 +1,285 @@
 "use client";
 
-import { motion } from "framer-motion";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { Eye, Gauge, MessageCircleWarning, PersonStanding, Play, Radio, Square } from "lucide-react";
+import ChatPanel from "@/components/dashboard/ChatPanel";
+import FeedbackPanel from "@/components/dashboard/FeedbackPanel";
 import StreamCallPanel from "@/components/dashboard/StreamCallPanel";
 import VideoUploadPanel from "@/components/dashboard/VideoUploadPanel";
-import MetricCard from "@/components/ui/MetricCard";
 import GlassCard from "@/components/ui/GlassCard";
-import AnimatedNumber from "@/components/ui/AnimatedNumber";
+import MetricCard, { type Verdict } from "@/components/ui/MetricCard";
+import ProgressBar from "@/components/ui/ProgressBar";
+import { useBackendHealth } from "@/hooks/useBackendHealth";
 import { useMetricsStream } from "@/hooks/useMetricsStream";
-import { addSession, type StoredSession, type SessionMetricsSnapshot } from "@/lib/sessionStore";
-import {
-  Gauge,
-  Eye,
-  MessageCircleWarning,
-  PersonStanding,
-  Play,
-  Square,
-  Radio,
-  Wifi,
-  WifiOff,
-} from "lucide-react";
-
-// Semi-circle gauge component
-function SemiCircleGauge({
-  value,
-  max,
-  color,
-}: {
-  value: number;
-  max: number;
-  color: string;
-}) {
-  const percentage = Math.min(value / max, 1);
-
-  return (
-    <div className="relative w-full flex justify-center">
-      <svg
-        viewBox="0 0 120 70"
-        className="w-full max-w-[160px]"
-      >
-        {/* Background arc */}
-        <path
-          d="M 10 65 A 50 50 0 0 1 110 65"
-          fill="none"
-          stroke="rgba(255,255,255,0.06)"
-          strokeWidth="8"
-          strokeLinecap="round"
-        />
-        {/* Value arc */}
-        <motion.path
-          d="M 10 65 A 50 50 0 0 1 110 65"
-          fill="none"
-          stroke={color}
-          strokeWidth="8"
-          strokeLinecap="round"
-          initial={{ pathLength: 0 }}
-          animate={{ pathLength: percentage }}
-          transition={{ duration: 1.5, ease: [0.25, 0.1, 0.25, 1] }}
-          style={{ filter: `drop-shadow(0 0 6px ${color}40)` }}
-        />
-        {/* Needle */}
-        <motion.line
-          x1="60"
-          y1="65"
-          x2="60"
-          y2="25"
-          stroke="white"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          style={{ transformOrigin: "60px 65px" }}
-          initial={{ rotate: -90 }}
-          animate={{ rotate: -90 + 180 * percentage }}
-          transition={{ duration: 1.5, ease: [0.25, 0.1, 0.25, 1] }}
-          opacity={0.6}
-        />
-        <circle cx="60" cy="65" r="3" fill="white" opacity="0.4" />
-      </svg>
-    </div>
-  );
-}
-
-// Circular progress component
-function CircularProgress({
-  value,
-  color,
-  size = 80,
-}: {
-  value: number;
-  color: string;
-  size?: number;
-}) {
-  const radius = (size - 10) / 2;
-  const circumference = 2 * Math.PI * radius;
-
-  return (
-    <div className="relative flex items-center justify-center" style={{ width: size, height: size }}>
-      <svg width={size} height={size} className="-rotate-90">
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke="rgba(255,255,255,0.06)"
-          strokeWidth="5"
-        />
-        <motion.circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke={color}
-          strokeWidth="5"
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          initial={{ strokeDashoffset: circumference }}
-          animate={{ strokeDashoffset: circumference * (1 - value / 100) }}
-          transition={{ duration: 1.5, ease: [0.25, 0.1, 0.25, 1] }}
-          style={{ filter: `drop-shadow(0 0 6px ${color}40)` }}
-        />
-      </svg>
-      <div className="absolute inset-0 flex items-center justify-center">
-        <AnimatedNumber
-          value={value}
-          suffix="%"
-          className="text-sm font-bold text-white/80"
-        />
-      </div>
-    </div>
-  );
-}
-
-// Horizontal progress bar
-function ProgressBar({
-  value,
-  color,
-}: {
-  value: number;
-  color: string;
-}) {
-  return (
-    <div className="w-full h-2 bg-white/[0.06] rounded-full overflow-hidden">
-      <motion.div
-        className="h-full rounded-full"
-        style={{ backgroundColor: color, boxShadow: `0 0 12px ${color}30` }}
-        initial={{ width: "0%" }}
-        animate={{ width: `${value}%` }}
-        transition={{ duration: 1.5, ease: [0.25, 0.1, 0.25, 1] }}
-      />
-    </div>
-  );
-}
-
-const container = {
-  hidden: {},
-  show: { transition: { staggerChildren: 0.1 } },
-};
-
-const fadeUp = {
-  hidden: { opacity: 0, y: 15 },
-  show: { opacity: 1, y: 0, transition: { duration: 0.5, ease: [0.25, 0.1, 0.25, 1] as const } },
-};
+import { GOOD_PACE, PACE_COLOR, show } from "@/lib/metrics";
+import { DEFAULT_SCENARIO, findScenario } from "@/lib/scenarios";
+import { SessionRecorder } from "@/lib/sessionRecorder";
+import { addSession, useSettings } from "@/lib/sessionStore";
+import type { SpeakingMetrics, SystemStatus } from "@/lib/types";
 
 export default function DashboardPageWrapper() {
+  // useSearchParams needs a Suspense boundary for the static build
   return (
-    <Suspense fallback={<div className="flex items-center justify-center h-64 text-white/30 text-sm">Loading dashboard…</div>}>
+    <Suspense fallback={<p className="text-sm text-white/50 text-center py-24">Loading…</p>}>
       <DashboardPage />
     </Suspense>
   );
 }
 
+const button =
+  "inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
+
 function DashboardPage() {
-  const searchParams = useSearchParams();
-  const scenarioType = searchParams.get("type") || "Free Practice";
+  const params = useSearchParams();
+  const settings = useSettings();
+  const scenario = findScenario(params.get("scenario")) ?? findScenario(settings.scenario) ?? DEFAULT_SCENARIO;
 
-  const [streamCallId, setStreamCallId] = useState("speakai-live");
-  const [streamReady, setStreamReady] = useState(false);
-  const [streamMediaReady, setStreamMediaReady] = useState(false);
+  const { liveAvailable } = useBackendHealth();
+  const stream = useMetricsStream();
+  const { connection, session, metrics, startDemo, stopSession } = stream;
+  const [callId, setCallId] = useState<string | null>(null);
 
-  const {
-    metrics,
-    connectionStatus,
-    sessionStatus,
-    systemStatus,
-    lastError,
-    connect,
-    startSession,
-    stopSession,
-    startDemo,
-    chatMessages,
-    transcript,
-    conversationState,
-    sendMessage,
-  } = useMetricsStream({ url: "ws://localhost:8080/ws/metrics", autoConnect: false });
+  const running = session === "active" || session === "demo";
+  const connected = connection === "connected";
 
-  // Auto-connect on mount
+  // ── Recording: starts with the session, saves however it ends ──────────
+  const recorderRef = useRef<SessionRecorder | null>(null);
   useEffect(() => {
-    connect();
-  }, [connect]);
-
-  // -- Session tracking for persistence --
-  const sessionStartRef = useRef<number | null>(null);
-  const timelineRef = useRef<Array<{ time: number; metrics: SessionMetricsSnapshot }>>([]);
-  const lastSnapshotRef = useRef<number>(0);
-  const [sessionLabel, setSessionLabel] = useState(scenarioType);
-
-  // Update label when query param changes
-  useEffect(() => {
-    setSessionLabel(searchParams.get("type") || "Free Practice");
-  }, [searchParams]);
-
-  // Accumulate timeline snapshots every 30s during active session
-  useEffect(() => {
-    if (sessionStatus === "idle") return;
-
-    const snap = (): SessionMetricsSnapshot => ({
-      eye_contact: metrics.eye_contact,
-      head_stability: metrics.head_stability,
-      posture_score: metrics.posture_score,
-      facial_engagement: metrics.facial_engagement,
-      attention_intensity: metrics.attention_intensity,
-      filler_words: metrics.filler_words,
-      words_per_minute: metrics.words_per_minute,
-    });
-
-    const now = Date.now();
-    if (sessionStartRef.current === null) {
-      sessionStartRef.current = now;
-      timelineRef.current = [{ time: 0, metrics: snap() }];
-      lastSnapshotRef.current = now;
-    } else if (now - lastSnapshotRef.current >= 30_000) {
-      timelineRef.current.push({
-        time: Math.round((now - sessionStartRef.current) / 1000),
-        metrics: snap(),
+    if (!running) return;
+    const recorder = new SessionRecorder();
+    recorderRef.current = recorder;
+    // Runs on stop, on a lost connection, and on leaving the page.
+    return () => {
+      recorderRef.current = null;
+      const result = recorder.finish();
+      if (!result) return;
+      addSession({
+        ...result,
+        title: session === "demo" ? "Demo session" : scenario.name,
+        scenario: session === "demo" ? null : scenario.name,
+        source: session === "demo" ? "demo" : "live",
       });
-      lastSnapshotRef.current = now;
-    }
-  }, [metrics, sessionStatus]);
-
-  // Save session when it stops
-  const handleStop = useCallback(() => {
-    // Capture final metrics before stopping
-    const durationSeconds = sessionStartRef.current
-      ? Math.round((Date.now() - sessionStartRef.current) / 1000)
-      : 0;
-
-    const finalSnap: SessionMetricsSnapshot = {
-      eye_contact: metrics.eye_contact,
-      head_stability: metrics.head_stability,
-      posture_score: metrics.posture_score,
-      facial_engagement: metrics.facial_engagement,
-      attention_intensity: metrics.attention_intensity,
-      filler_words: metrics.filler_words,
-      words_per_minute: metrics.words_per_minute,
     };
+  }, [running, session, scenario.name]);
 
-    const compositeScore = Math.round(
-      (metrics.eye_contact +
-        metrics.posture_score +
-        metrics.head_stability +
-        metrics.facial_engagement) /
-        4
-    );
-
-    if (durationSeconds > 3) {
-      const stored: StoredSession = {
-        id: crypto.randomUUID(),
-        title: `${sessionLabel} Session`,
-        type: sessionLabel,
-        date: new Date().toISOString(),
-        durationSeconds,
-        score: compositeScore,
-        metrics: finalSnap,
-        timeline: timelineRef.current,
-      };
-      addSession(stored);
-    }
-
-    // Reset tracking
-    sessionStartRef.current = null;
-    timelineRef.current = [];
-    lastSnapshotRef.current = 0;
-
-    stopSession();
-  }, [metrics, sessionLabel, stopSession]);
-
-
-
-  // Auto-start demo if query param says so
   useEffect(() => {
-    if (searchParams.get("autostart") === "demo" && connectionStatus === "connected" && sessionStatus === "idle") {
+    if (metrics) recorderRef.current?.add(metrics);
+  }, [metrics]);
+
+  // ── /dashboard?demo=1 starts the demo once ─────────────────────────────
+  const wantsDemo = params.get("demo") === "1";
+  const demoStarted = useRef(false);
+  useEffect(() => {
+    if (wantsDemo && connected && !demoStarted.current) {
+      demoStarted.current = true;
       startDemo();
     }
-    if (
-      searchParams.get("autostart") === "live" &&
-      connectionStatus === "connected" &&
-      sessionStatus === "idle" &&
-      streamReady
-    ) {
-      startSession(streamCallId);
-    }
-    // Only run once when connected
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionStatus, streamReady, streamCallId]);
+  }, [wantsDemo, connected, startDemo]);
 
-  const isSessionActive = sessionStatus !== "idle";
-
-  // Derive trend helpers (simple: compare to baseline or show neutral)
-  const eyeTrend = metrics.eye_contact >= 70 ? ("up" as const) : ("down" as const);
-  const postureTrend = metrics.posture_score >= 80 ? ("up" as const) : ("down" as const);
-  const fillerTrend = metrics.filler_words <= 3 ? ("down" as const) : ("up" as const);
-  const wpmTrend = metrics.words_per_minute >= 120 && metrics.words_per_minute <= 160 ? ("up" as const) : ("down" as const);
+  // The coach has nobody to coach once the user leaves the call.
+  const handleCallChange = useCallback(
+    (id: string | null) => {
+      setCallId(id);
+      if (id === null && (session === "active" || session === "starting")) stopSession();
+    },
+    [session, stopSession],
+  );
 
   return (
-    <motion.div
-      variants={container}
-      initial="hidden"
-      animate="show"
-      className="space-y-6"
-    >
-      {/* Session Control Bar */}
-      <motion.div variants={fadeUp} className="flex items-center justify-between gap-4 flex-wrap">
-        <div className="flex items-center gap-3">
+    <div className="space-y-6">
+      {/* ── Controls ── */}
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+        <div className="min-w-0 flex-1 basis-72">
           <div className="flex items-center gap-2">
-            {connectionStatus === "connected" ? (
-              <Wifi className="w-4 h-4 text-[#22C55E]" />
-            ) : connectionStatus === "reconnecting" ? (
-              <WifiOff className="w-4 h-4 text-[#F59E0B] animate-pulse" />
-            ) : (
-              <WifiOff className="w-4 h-4 text-white/30" />
-            )}
-            <span className="text-xs text-white/40 capitalize">{connectionStatus}</span>
-          </div>
-          {isSessionActive && (
-            <div className="flex items-center gap-1.5">
-              <Radio className="w-3 h-3 text-[#EF4444] animate-pulse" />
-              <span className="text-xs text-white/50 uppercase tracking-wider font-medium">
-                {sessionStatus === "demo" ? "Demo Mode" : "Live Session"}
+            <scenario.icon className="w-4 h-4" style={{ color: scenario.color }} />
+            <h2 className="text-base font-semibold text-white/90">{scenario.name}</h2>
+            {running && (
+              <span className="flex items-center gap-1.5 text-xs text-white/60">
+                <span className="w-2 h-2 rounded-full bg-[#EF4444] animate-pulse" />
+                {session === "demo" ? "Demo, simulated data" : "Live"}
               </span>
-            </div>
-          )}
-          {/* Explicit mode indicator (requirement #5) */}
-          {isSessionActive && sessionStatus !== "demo" && systemStatus?.session_mode && (
-            <span
-              className={`text-[10px] font-semibold uppercase tracking-widest px-2 py-0.5 rounded-full border ${
-                systemStatus.session_mode === "multimodal"
-                  ? "text-[#22C55E] border-[#22C55E]/30 bg-[#22C55E]/10"
-                  : systemStatus.session_mode === "audio_only"
-                  ? "text-[#F59E0B] border-[#F59E0B]/30 bg-[#F59E0B]/10"
-                  : "text-white/30 border-white/10 bg-white/5"
-              }`}
-            >
-              {systemStatus.session_mode === "multimodal"
-                ? "Multimodal"
-                : systemStatus.session_mode === "audio_only"
-                ? "Audio Only"
-                : "Unavailable"}
-            </span>
-          )}
-          {/* Session state badge */}
-          {isSessionActive && sessionStatus !== "demo" && systemStatus?.session_state && systemStatus.session_state !== "active" && (
-            <span
-              className={`text-[10px] font-semibold uppercase tracking-widest px-2 py-0.5 rounded-full border ${
-                systemStatus.session_state === "degraded"
-                  ? "text-[#F59E0B] border-[#F59E0B]/30 bg-[#F59E0B]/10"
-                  : systemStatus.session_state === "failed"
-                  ? "text-[#EF4444] border-[#EF4444]/30 bg-[#EF4444]/10"
-                  : systemStatus.session_state === "ready"
-                  ? "text-[#4F8CFF] border-[#4F8CFF]/30 bg-[#4F8CFF]/10"
-                  : "text-white/30 border-white/10 bg-white/5"
-              }`}
-            >
-              {systemStatus.session_state}
-            </span>
-          )}
+            )}
+          </div>
+          <p className="text-sm text-white/55 mt-1">{scenario.prompt}</p>
         </div>
-
         <div className="flex items-center gap-2">
-          {!isSessionActive ? (
+          {session === "idle" ? (
             <>
               <button
-                onClick={() => startSession(streamCallId)}
-                disabled={connectionStatus !== "connected" || !streamReady || !streamMediaReady}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#4F8CFF]/15 text-[#4F8CFF] border border-[#4F8CFF]/20 hover:bg-[#4F8CFF]/25 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                onClick={() =>
+                  callId &&
+                  stream.startSession({
+                    callId,
+                    scenario: scenario.name,
+                    interruptions: settings.interruptions,
+                  })
+                }
+                disabled={!connected || !callId}
+                title={callId ? undefined : "Join the call first"}
+                className={`${button} bg-[#4F8CFF]/15 text-[#4F8CFF] border-[#4F8CFF]/20 hover:bg-[#4F8CFF]/25`}
               >
-                <Play className="w-3.5 h-3.5" /> Start Session
+                <Play className="w-3.5 h-3.5" /> Start session
               </button>
               <button
                 onClick={startDemo}
-                disabled={connectionStatus !== "connected"}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#8B5CF6]/15 text-[#8B5CF6] border border-[#8B5CF6]/20 hover:bg-[#8B5CF6]/25 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                disabled={!connected}
+                className={`${button} bg-[#8B5CF6]/15 text-[#A78BFA] border-[#8B5CF6]/20 hover:bg-[#8B5CF6]/25`}
               >
-                <Radio className="w-3.5 h-3.5" /> Demo Mode
+                <Radio className="w-3.5 h-3.5" /> Try the demo
               </button>
             </>
           ) : (
             <button
-              onClick={handleStop}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[#EF4444]/15 text-[#EF4444] border border-[#EF4444]/20 hover:bg-[#EF4444]/25 transition-colors"
+              onClick={stopSession}
+              className={`${button} bg-[#EF4444]/15 text-[#EF4444] border-[#EF4444]/20 hover:bg-[#EF4444]/25`}
             >
-              <Square className="w-3.5 h-3.5" /> Stop Session
+              <Square className="w-3.5 h-3.5" />
+              {session === "starting" ? "Coach is joining… Cancel" : "Stop session"}
             </button>
           )}
         </div>
-      </motion.div>
+      </div>
 
-      {lastError && (
-        <motion.p variants={fadeUp} className="text-xs text-[#EF4444]/80 -mt-2">
-          {lastError}
-        </motion.p>
-      )}
+      <div role="status" className="empty:hidden space-y-1">
+        {connection !== "connected" && (
+          <p className="text-sm text-[#F59E0B]">
+            {connection === "connecting"
+              ? "Connecting to the server…"
+              : "Can't reach the server. Start the Python backend; this page reconnects by itself."}
+          </p>
+        )}
+        {stream.notice && <p className="text-sm text-[#F59E0B]">{stream.notice}</p>}
+        {session === "active" && <LiveHints system={stream.system} metrics={metrics} />}
+      </div>
 
-      {sessionStatus === "active" && systemStatus?.session_mode === "audio_only" && (
-        <motion.p variants={fadeUp} className="text-xs text-[#F59E0B]/80 -mt-2">
-          Audio-only mode — visual metrics (eye contact, posture) unavailable. WPM and filler words are tracking from speech.
-        </motion.p>
-      )}
-
-      {sessionStatus === "active" && systemStatus?.session_state === "degraded" && systemStatus?.session_mode !== "audio_only" && (
-        <motion.p variants={fadeUp} className="text-xs text-[#F59E0B]/80 -mt-2">
-          Session degraded — some capabilities are limited. Check camera and network.
-        </motion.p>
-      )}
-
+      {/* ── Video and metrics ── */}
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        {/* Video Feed - Left Column */}
-        <motion.div variants={fadeUp} className="lg:col-span-3">
+        <div className="lg:col-span-3">
           <StreamCallPanel
-            connectionStatus={connectionStatus}
-            sessionStatus={sessionStatus}
-            streaming={isSessionActive}
-            onReadyChange={setStreamReady}
-            onMediaReadyChange={setStreamMediaReady}
-            onCallIdChange={setStreamCallId}
-            pipelineStatus={systemStatus?.pipeline}
-            healthStatus={systemStatus?.health}
-            sessionMode={systemStatus?.session_mode}
+            available={liveAvailable}
+            demo={session === "demo"}
+            cameraOnJoin={settings.cameraOnJoin}
+            sessionActive={session === "active"}
+            system={stream.system}
+            onCallChange={handleCallChange}
           />
-          {/* Video Upload & Analysis Panel */}
-          <motion.div variants={fadeUp} className="mt-4">
-            <VideoUploadPanel />
-          </motion.div>
-        </motion.div>
-
-        {/* Metrics - Right Column */}
-        <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-4">
-          {/* Words Per Minute */}
-          <motion.div variants={fadeUp}>
-            <MetricCard
-              label="Words Per Minute"
-              value={Math.round(metrics.words_per_minute)}
-              suffix="WPM"
-              trend={wpmTrend}
-              trendValue={wpmTrend === "up" ? "Good pace" : "Adjust pace"}
-              icon={<Gauge className="w-5 h-5" />}
-              color="blue"
-            >
-              <SemiCircleGauge value={metrics.words_per_minute} max={200} color="#4F8CFF" />
-            </MetricCard>
-          </motion.div>
-
-          {/* Eye Contact */}
-          <motion.div variants={fadeUp}>
-            <MetricCard
-              label="Eye Contact"
-              value={Math.round(metrics.eye_contact)}
-              suffix="%"
-              trend={eyeTrend}
-              trendValue={eyeTrend === "up" ? "Strong" : "Needs focus"}
-              icon={<Eye className="w-5 h-5" />}
-              color="green"
-            >
-              <ProgressBar value={metrics.eye_contact} color="#22C55E" />
-            </MetricCard>
-          </motion.div>
-
-          {/* Filler Words */}
-          <motion.div variants={fadeUp}>
-            <MetricCard
-              label="Filler Words"
-              value={Math.round(metrics.filler_words)}
-              trend={fillerTrend}
-              trendValue={fillerTrend === "down" ? "Low" : "High"}
-              icon={<MessageCircleWarning className="w-5 h-5" />}
-              color="warning"
-            >
-              <ProgressBar value={Math.min(metrics.filler_words * 10, 100)} color="#F59E0B" />
-            </MetricCard>
-          </motion.div>
-
-          {/* Posture Score */}
-          <motion.div variants={fadeUp}>
-            <MetricCard
-              label="Posture Score"
-              value={Math.round(metrics.posture_score)}
-              suffix="%"
-              trend={postureTrend}
-              trendValue={postureTrend === "up" ? "Aligned" : "Adjust"}
-              icon={<PersonStanding className="w-5 h-5" />}
-              color="violet"
-            >
-              <div className="flex justify-center">
-                <CircularProgress value={metrics.posture_score} color="#8B5CF6" />
-              </div>
-            </MetricCard>
-          </motion.div>
+        </div>
+        <div className="lg:col-span-2 grid grid-cols-2 gap-4">
+          <LiveMetrics metrics={metrics} />
         </div>
       </div>
 
-      {/* Session Summary Row */}
-      <motion.div variants={fadeUp}>
-        <GlassCard className="p-6" hover={false}>
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-sm font-semibold text-white/80">
-              Session Overview
-            </h3>
-            <span className="text-xs text-white/30 font-mono capitalize">
-              {sessionStatus === "idle" ? "Standby" : `${sessionStatus} session`}
-            </span>
+      {/* ── Conversation and feedback ── */}
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        <div className="lg:col-span-3">
+          <ChatPanel
+            messages={stream.chat}
+            transcript={stream.transcript}
+            conversation={stream.conversation}
+            active={running}
+            onSend={stream.sendMessage}
+          />
+        </div>
+        <div className="lg:col-span-2">
+          <FeedbackPanel feedback={stream.feedback} active={running} />
+        </div>
+      </div>
+
+      <VideoUploadPanel />
+    </div>
+  );
+}
+
+/** Says why something isn't being measured, instead of just showing dashes. */
+function LiveHints({ system, metrics }: { system: SystemStatus | null; metrics: SpeakingMetrics | null }) {
+  const hints: string[] = [];
+  if (system?.health && !system.health.model) {
+    hints.push("The coach lost its connection to Gemini. Stop and start the session again.");
+  }
+  if (system?.session_mode === "audio_only") {
+    hints.push("The coach can't see you. Turn your camera on for eye contact and posture.");
+  }
+  if (system?.session_mode === "video_only") {
+    hints.push("The coach can't hear you. Turn your microphone on for pace and filler words.");
+  }
+  if (metrics && metrics.source === "mediapipe" && metrics.face_detected && !metrics.pose_detected) {
+    hints.push("Your shoulders are out of frame, so posture isn't scored. Move back a little.");
+  }
+  return hints.map((hint) => (
+    <p key={hint} className="text-sm text-white/60">
+      {hint}
+    </p>
+  ));
+}
+
+function LiveMetrics({ metrics }: { metrics: SpeakingMetrics | null }) {
+  const face = metrics?.face_detected ? metrics : null;
+  const pose = metrics?.pose_detected ? metrics : null;
+  const wpm = metrics?.words_per_minute || null;
+  const [slow, fast] = GOOD_PACE;
+
+  const pace: Verdict | null =
+    wpm === null
+      ? null
+      : wpm > fast
+        ? { good: false, text: "Slow down" }
+        : wpm < slow
+          ? { good: false, text: "Speed up" }
+          : { good: true, text: "Good pace" };
+
+  return (
+    <>
+      <MetricCard
+        label="Pace"
+        value={wpm}
+        unit="wpm"
+        verdict={pace}
+        icon={<Gauge className="w-5 h-5" />}
+        color={PACE_COLOR}
+      >
+        <ProgressBar value={((wpm ?? 0) / 220) * 100} color={PACE_COLOR} />
+      </MetricCard>
+      <MetricCard
+        label="Filler words"
+        value={metrics ? metrics.filler_words : null}
+        icon={<MessageCircleWarning className="w-5 h-5" />}
+        color="#F59E0B"
+      >
+        <p className="text-xs text-white/50">Um, uh, you know, basically…</p>
+      </MetricCard>
+      <MetricCard
+        label="Eye contact"
+        value={face?.eye_contact ?? null}
+        unit="%"
+        verdict={face && (face.eye_contact >= 70 ? { good: true, text: "Strong" } : { good: false, text: "Look up" })}
+        icon={<Eye className="w-5 h-5" />}
+        color="#22C55E"
+      >
+        <ProgressBar value={face?.eye_contact ?? 0} color="#22C55E" />
+      </MetricCard>
+      <MetricCard
+        label="Posture"
+        value={pose?.posture_score ?? null}
+        unit="%"
+        verdict={pose && (pose.posture_score >= 75 ? { good: true, text: "Upright" } : { good: false, text: "Adjust" })}
+        icon={<PersonStanding className="w-5 h-5" />}
+        color="#A78BFA"
+      >
+        <ProgressBar value={pose?.posture_score ?? 0} color="#8B5CF6" />
+      </MetricCard>
+      <GlassCard className="col-span-2 p-4 sm:p-5 grid grid-cols-3 gap-4" hover={false}>
+        {[
+          { label: "Head stability", value: face?.head_stability },
+          { label: "Engagement", value: face?.facial_engagement },
+          { label: "Attention", value: face?.attention_intensity },
+        ].map(({ label, value }) => (
+          <div key={label}>
+            <p className="text-xs text-white/55">{label}</p>
+            <p className="text-xl font-semibold text-white/90 mt-1 tabular-nums">{show(value, "%")}</p>
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-6">
-            {[
-              { label: "Head Stability", value: `${Math.round(metrics.head_stability)}%`, sub: metrics.head_stability >= 70 ? "Steady" : "Unstable" },
-              { label: "Engagement", value: `${Math.round(metrics.facial_engagement)}%`, sub: metrics.facial_engagement >= 70 ? "Expressive" : "Flat" },
-              { label: "Attention", value: `${Math.round(metrics.attention_intensity)}%`, sub: metrics.attention_intensity >= 70 ? "Focused" : "Distracted" },
-              { label: "Overall", value: `${Math.round((metrics.eye_contact + metrics.posture_score + metrics.head_stability + metrics.facial_engagement) / 4)}%`, sub: "Composite" },
-              { label: "Conversation", value: `${conversationState?.turn_count ?? 0}`, sub: conversationState?.is_agent_speaking ? "AI Speaking" : conversationState?.is_user_speaking ? "User Speaking" : `${chatMessages.length} msgs` },
-            ].map((stat, i) => (
-              <motion.div
-                key={stat.label}
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.8 + i * 0.1 }}
-              >
-                <p className="text-xs text-white/40 mb-1">{stat.label}</p>
-                <p className="text-xl font-bold text-white/90">{stat.value}</p>
-                <p className="text-[11px] text-white/30 mt-0.5">{stat.sub}</p>
-              </motion.div>
-            ))}
-          </div>
-        </GlassCard>
-      </motion.div>
-    </motion.div>
+        ))}
+      </GlassCard>
+    </>
   );
 }

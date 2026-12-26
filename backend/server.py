@@ -1,45 +1,23 @@
 """
 SpeakAI — FastAPI Server
 
-================================================================================
-Architecture:
-  • Per-WebSocket session backed by AIService (real Stream call participant)
-    or DemoService (simulated fallback)
-  • AIService creates a Vision Agent that joins a Stream Video call:
-      - Subscribes to participant audio + video tracks
-      - Processes frames via SpeakingCoachProcessor (VideoProcessorPublisher)
-      - Runs Gemini Realtime for multimodal understanding
-      - Publishes TTS audio responses back into the call
-  • No base64 frame hacks — the Agent uses Stream's edge media routing
-  • Structured metrics + feedback streamed to frontend over WebSocket
-  • System status debug messages every 5 s
-================================================================================
+    GET  /health          what this server can do right now
+    GET  /token           short-lived Stream Video token for the browser
+    GET  /sessions        running sessions
+    POST /analyze-video   score an uploaded video
+    WS   /ws/metrics      one coaching session per connection
 
-Endpoints:
-  WS  /ws/metrics           — real-time session stream
-  GET /health               — server health
-  GET /sessions             — list active sessions with telemetry
-  GET /session/{session_id} — single session detail
+WebSocket, client → server:
+    start_session  { call_id, scenario?, interruptions? }
+    start_demo
+    stop_session
+    send_message   { text }
+    ping
 
-Client → Server messages:
-  { type: "start_session", call_id: "..." }  → join a Stream call
-  { type: "start_demo" }                     → simulated metrics
-  { type: "stop_session" }                   → stop current service
-  { type: "send_message", text: "..." }      → send chat to AI agent
-  { type: "ping" }                           → keepalive
-
-Server → Client messages:
-  { type: "metrics", data: {...} }           → per-frame metrics
-  { type: "feedback", data: {...} }          → coaching feedback
-  { type: "chat", data: {...} }              → conversation message
-  { type: "transcript", data: {...} }        → speech transcript entry
-  { type: "conversation_state", data: {...} }→ conversation state
-  { type: "system_status", payload: {...} }  → debug telemetry
-  { type: "session_started", data: {...} }   → ack
-  { type: "session_stopped", data: {...} }   → ack + summary
-  { type: "demo_started", data: {...} }      → ack
-  { type: "pong" }                           → keepalive ack
-  { type: "error", message: "..." }          → error
+WebSocket, server → client. Payloads are always under "data":
+    session_starting, session_started, session_stopped, session_failed
+    demo_started, metrics, feedback, chat, transcript, conversation_state
+    system_status, error, pong
 """
 
 from __future__ import annotations
@@ -47,490 +25,317 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
+import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict
-
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-
-from .core.config import server_cfg, sdk_cfg
-from .services.ai_service import AIService
-from .services.registry import ServiceRegistry
-from .services.demo_service import DemoService
+from typing import Any
 
 import jwt
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
+from .core.config import MAX_UPLOAD_BYTES, live_cfg, server_cfg
+from .processing.coaching import DEFAULT_SCENARIO, SCENARIOS
+from .processing.video_analysis import VideoAnalysisError, analyze_video
+from .services.ai_service import AIService
+from .services.demo_service import DemoService
+from .services.registry import SessionRegistry
 
-logger = logging.getLogger("speakai")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
 )
+logger = logging.getLogger("speakai")
 
-# ---------------------------------------------------------------------------
-# Service Registry
-# ---------------------------------------------------------------------------
+VERSION = "5.0.0"
+TOKEN_LIFETIME_S = 3600
+AGENT_ID_PREFIX = "speakai-coach-"
+MAX_MESSAGE_CHARS = 2000
 
-registry = ServiceRegistry()
+_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
-# Track demo services separately (they don't go through AIService)
-_demo_services: Dict[str, DemoService] = {}
-
-# ---------------------------------------------------------------------------
-# FastAPI Lifespan
-# ---------------------------------------------------------------------------
+registry = SessionRegistry()
+# MediaPipe is CPU-bound; more than two uploads at once only makes all of them slower.
+_analysis_slots = asyncio.Semaphore(2)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("🚀 SpeakAI Backend starting...")
-    logger.info(f"   Stream keys configured: {sdk_cfg.has_all_keys}")
+async def lifespan(_: FastAPI):
+    if live_cfg.available:
+        logger.info("Live coaching ready (model: %s)", live_cfg.gemini_model)
+    else:
+        logger.info(
+            "Live coaching off, missing %s. Demo mode and uploads still work.",
+            ", ".join(live_cfg.missing_keys),
+        )
     yield
-    logger.info("🛑 Shutting down — closing all services...")
     await registry.stop_all()
-    for sid in list(_demo_services.keys()):
-        await _demo_services.pop(sid).stop()
-    logger.info("🛑 SpeakAI Backend stopped")
 
-
-# ---------------------------------------------------------------------------
-# FastAPI App
-# ---------------------------------------------------------------------------
 
 app = FastAPI(
-    title="SpeakAI — Real-Time AI Speaking Coach",
-    version="4.1.0",
-    description=(
-        "AI agent that joins Stream Video calls as a real participant, "
-        "analyses the speaker's video+audio via Vision Agents SDK, and "
-        "publishes spoken coaching responses back into the call."
-    ),
+    title="SpeakAI",
+    version=VERSION,
+    description="Real-time AI public speaking coach",
     lifespan=lifespan,
 )
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(server_cfg.cors_origins),
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
 
 # ---------------------------------------------------------------------------
-# REST Endpoints
+# REST
 # ---------------------------------------------------------------------------
 
 @app.get("/health")
-async def health():
+async def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "4.1.0",
-        "sdk_keys_configured": sdk_cfg.has_all_keys,
-        "active_sessions": registry.active_count,
-        "active_demos": len(_demo_services),
+        "version": VERSION,
+        "live_available": live_cfg.available,
+        "missing_keys": live_cfg.missing_keys,
+        "active_sessions": len(registry.all()),
     }
 
 
 @app.get("/token")
-async def token(user_id: str):
-    if not sdk_cfg.stream_api_key or not sdk_cfg.stream_api_secret:
-        return {"error": "Stream API keys not configured"}
-
+async def token(user_id: str = Query(pattern=f"^{_ID.pattern}$")) -> dict[str, str]:
+    if not (live_cfg.stream_api_key and live_cfg.stream_api_secret):
+        raise HTTPException(503, "Stream isn't configured. Add STREAM_API_KEY and STREAM_API_SECRET to .env.")
+    if user_id.startswith(AGENT_ID_PREFIX):
+        raise HTTPException(403, "That user ID is reserved for the coach.")
     now = int(time.time())
-    payload = {
+    claims = {
         "user_id": user_id,
-        "iat": now,
-        "exp": now + 3600,
+        "iat": now - 10,  # Stream rejects tokens "from the future" if clocks drift
+        "exp": now + TOKEN_LIFETIME_S,
     }
-    stream_token = jwt.encode(payload, sdk_cfg.stream_api_secret, algorithm="HS256")
-
     return {
-        "api_key": sdk_cfg.stream_api_key,
-        "token": stream_token,
+        "api_key": live_cfg.stream_api_key,
+        "token": jwt.encode(claims, live_cfg.stream_api_secret, algorithm="HS256"),
         "user_id": user_id,
     }
 
 
 @app.get("/sessions")
-async def list_sessions():
-    result: Dict[str, Any] = {}
-    for sid, svc in registry.all_services.items():
-        result[sid] = {
-            "active": svc.is_active,
-            "telemetry": svc.telemetry.to_dict(),
-        }
-    for sid, demo in _demo_services.items():
-        result[sid] = {
-            "active": demo.is_active,
-            "mode": "demo",
-            "telemetry": demo.telemetry.to_dict(),
-        }
-    return result
+async def sessions() -> list[dict[str, Any]]:
+    return [{**s.status(), "active": s.is_active} for s in registry.all()]
 
-
-@app.get("/session/{session_id}")
-async def session_detail(session_id: str):
-    svc = registry.get(session_id)
-    if svc:
-        return {
-            "session_id": session_id,
-            "active": svc.is_active,
-            "telemetry": svc.telemetry.to_dict(),
-        }
-    demo = _demo_services.get(session_id)
-    if demo:
-        return {
-            "session_id": session_id,
-            "active": demo.is_active,
-            "mode": "demo",
-            "telemetry": demo.telemetry.to_dict(),
-        }
-    return {"error": "session not found"}
-
-
-# ---------------------------------------------------------------------------
-# Video Upload Analysis
-# ---------------------------------------------------------------------------
 
 @app.post("/analyze-video")
-async def analyze_video(file: UploadFile = File(...)):
-    """
-    Accept a video upload, run MediaPipe frame-by-frame analysis,
-    and return aggregated speaking metrics + timeline.
-    """
-    import tempfile, os
+async def analyze_upload(file: UploadFile = File()) -> dict[str, Any]:
+    if not (file.content_type or "").startswith("video/"):
+        raise HTTPException(415, "Please upload a video file.")
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"Videos can be up to {MAX_UPLOAD_BYTES // 1024**2} MB.")
 
-    content_type = file.content_type or ""
-    if not content_type.startswith("video/"):
-        return JSONResponse(status_code=400, content={"error": f"Expected video, got {content_type}"})
-
+    # A real path, because PyAV needs to seek and Windows can't reopen a
+    # NamedTemporaryFile that is still open.
+    fd, path = tempfile.mkstemp(suffix=".video")
     try:
-        suffix = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = tmp.name
-            tmp.write(await file.read())
-    except Exception as e:
-        return JSONResponse(status_code=500, content={"error": f"Upload failed: {str(e)[:200]}"})
-
-    try:
-        result = await asyncio.get_running_loop().run_in_executor(None, _process_video_file, tmp_path)
-        return result
-    except Exception as e:
-        logger.error(f"Video analysis error: {e}", exc_info=True)
-        return JSONResponse(status_code=500, content={"error": f"Analysis failed: {str(e)[:200]}"})
+        with os.fdopen(fd, "wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                out.write(chunk)
+        async with _analysis_slots:
+            return await asyncio.to_thread(analyze_video, path)
+    except VideoAnalysisError as exc:
+        raise HTTPException(422, str(exc)) from exc
     finally:
+        os.unlink(path)
+
+
+# ---------------------------------------------------------------------------
+# WebSocket
+# ---------------------------------------------------------------------------
+
+class Connection:
+    """One browser tab. Holds at most one session, live or demo."""
+
+    def __init__(self, ws: WebSocket) -> None:
+        self._ws = ws
+        self._session: Any | None = None
+        self._starting: asyncio.Task[None] | None = None
+
+    async def send(self, kind: str, data: dict[str, Any] | None = None) -> None:
         try:
-            os.unlink(tmp_path)
+            await self._ws.send_text(json.dumps({"type": kind, "data": data or {}}))
+        except (WebSocketDisconnect, RuntimeError):
+            pass  # the tab is gone; close() is about to clean up
+
+    async def error(self, message: str) -> None:
+        await self.send("error", {"message": message})
+
+    def _emitters(self) -> dict[str, Any]:
+        def model(kind: str):
+            async def emit(item: Any) -> None:
+                await self.send(kind, item.to_dict())
+            return emit
+
+        async def status(data: dict[str, Any]) -> None:
+            await self.send("system_status", data)
+
+        return {
+            "on_metrics": model("metrics"),
+            "on_feedback": model("feedback"),
+            "on_chat": model("chat"),
+            "on_transcript": model("transcript"),
+            "on_conversation_state": model("conversation_state"),
+            "on_status": status,
+        }
+
+    # ── Messages ────────────────────────────────────────────────────────
+
+    async def handle(self, message: dict[str, Any]) -> None:
+        kind = message.get("type")
+        if kind == "ping":
+            await self.send("pong")
+        elif kind == "start_session":
+            await self._start_live(message)
+        elif kind == "start_demo":
+            await self._start_demo()
+        elif kind == "stop_session":
+            summary = await self._stop()
+            await self.send("session_stopped", summary)
+        elif kind == "send_message":
+            await self._send_message(message)
+        else:
+            await self.error("Unknown message type.")
+
+    async def _start_live(self, message: dict[str, Any]) -> None:
+        if self._session is not None:
+            await self.error("A session is already running.")
+            return
+        if not live_cfg.available:
+            await self.send("session_failed", {
+                "message": f"Live coaching isn't set up. Add {', '.join(live_cfg.missing_keys)} to .env."
+            })
+            return
+        call_id = message.get("call_id")
+        if not isinstance(call_id, str) or not _ID.fullmatch(call_id):
+            await self.send("session_failed", {
+                "message": "Call IDs can use letters, numbers, dashes and underscores (64 at most)."
+            })
+            return
+        scenario = message.get("scenario")
+
+        session = AIService(
+            uuid.uuid4().hex[:12],
+            **self._emitters(),
+            on_ended=self._session_ended,
+            scenario=scenario if scenario in SCENARIOS else DEFAULT_SCENARIO,
+            interruptions=message.get("interruptions") is not False,
+        )
+        self._session = session
+        registry.add(session)
+        await self.send("session_starting", {"session_id": session.session_id})
+        # Joining takes seconds; stay responsive to stop_session meanwhile.
+        self._starting = asyncio.create_task(self._join(session, call_id))
+
+    async def _join(self, session: AIService, call_id: str) -> None:
+        try:
+            info = await session.start(call_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("[%s] Couldn't start", session.session_id)
+            self._session = None
+            await registry.stop(session.session_id)
+            detail = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else type(exc).__name__
+            await self.send("session_failed", {"message": f"The coach couldn't join: {detail}"})
+        else:
+            await self.send("session_started", info)
+
+    async def _start_demo(self) -> None:
+        if self._session is not None:
+            await self.error("A session is already running.")
+            return
+        session = DemoService(uuid.uuid4().hex[:12], **self._emitters())
+        self._session = session
+        registry.add(session)
+        await self.send("demo_started", await session.start())
+
+    async def _send_message(self, message: dict[str, Any]) -> None:
+        text = message.get("text")
+        text = text.strip()[:MAX_MESSAGE_CHARS] if isinstance(text, str) else ""
+        if not text:
+            return
+        if self._session is None or not self._session.is_active:
+            await self.error("Start a session first.")
+            return
+        try:
+            await self._session.send_chat(text)
         except Exception:
-            pass
+            logger.exception("[%s] Chat failed", self._session.session_id)
+            await self.error("Your message couldn't be delivered to the coach.")
+
+    # ── Endings ─────────────────────────────────────────────────────────
+
+    async def _session_ended(self, reason: str) -> None:
+        """The session ended on its own. Runs apart from the session's own tasks."""
+        session = self._session
+        if session is None:
+            return
+        self._session = None
+
+        async def finish() -> None:
+            summary = await registry.stop(session.session_id)
+            await self.send("session_stopped", {**(summary or {}), "reason": reason})
+
+        task = asyncio.create_task(finish())
+        _background.add(task)
+        task.add_done_callback(_background.discard)
+
+    async def _stop(self) -> dict[str, Any]:
+        session, self._session = self._session, None
+        if self._starting is not None and not self._starting.done():
+            self._starting.cancel()
+            await asyncio.gather(self._starting, return_exceptions=True)
+        self._starting = None
+        if session is None:
+            return {}
+        return await registry.stop(session.session_id) or {}
+
+    async def close(self) -> None:
+        await self._stop()
 
 
-def _process_video_file(video_path: str) -> Dict[str, Any]:
-    """Process video frames with PyAV (Vision Agents SDK) + MediaPipe."""
-    import av as _av
+_background: set[asyncio.Task[None]] = set()
 
-    from .processing.processor import SpeakingCoachProcessor
-
-    try:
-        container = _av.open(video_path)
-    except Exception as e:
-        return {"error": f"Could not open video: {str(e)[:200]}"}
-
-    video_stream = container.streams.video[0]
-    total_frames = video_stream.frames or 0
-    fps = float(video_stream.average_rate or video_stream.guessed_rate or 30)
-    duration_s = float(video_stream.duration * video_stream.time_base) if video_stream.duration else (total_frames / fps if fps > 0 else 0)
-    width = video_stream.codec_context.width
-    height = video_stream.codec_context.height
-    sample_interval = max(1, int(fps / 3))  # ~3 FPS analysis
-
-    processor = SpeakingCoachProcessor(fps=3, max_workers=1)
-    all_metrics: list = []
-    frame_idx = 0
-
-    for frame in container.decode(video=0):
-        if frame_idx % sample_interval == 0:
-            frame_rgb = frame.to_ndarray(format="rgb24")
-            all_metrics.append(processor._analyze_sync(frame_rgb))
-        frame_idx += 1
-
-    container.close()
-    if processor._face_mesh:
-        processor._face_mesh.close()
-    if processor._pose:
-        processor._pose.close()
-    processor._executor.shutdown(wait=False)
-
-    if total_frames == 0:
-        total_frames = frame_idx
-
-    if not all_metrics:
-        return {"error": "No frames could be processed from the video"}
-
-    def avg(f: str) -> float:
-        return round(sum(getattr(m, f) for m in all_metrics) / len(all_metrics), 1)
-
-    timeline = []
-    for i, m in enumerate(all_metrics):
-        timeline.append({
-            "time_s": round(i * (sample_interval / fps), 1),
-            "eye_contact": round(m.eye_contact, 1),
-            "head_stability": round(m.head_stability, 1),
-            "posture_score": round(m.posture_score, 1),
-            "facial_engagement": round(m.facial_engagement, 1),
-            "attention_intensity": round(m.attention_intensity, 1),
-        })
-
-    overall = round((avg("eye_contact") + avg("head_stability") + avg("posture_score") + avg("facial_engagement")) / 4, 1)
-
-    return {
-        "status": "ok",
-        "video_info": {
-            "duration_s": round(duration_s, 1),
-            "total_frames": total_frames,
-            "fps": round(fps, 1),
-            "resolution": f"{width}x{height}",
-            "frames_analyzed": len(all_metrics),
-        },
-        "metrics": {
-            "eye_contact": avg("eye_contact"),
-            "head_stability": avg("head_stability"),
-            "posture_score": avg("posture_score"),
-            "facial_engagement": avg("facial_engagement"),
-            "attention_intensity": avg("attention_intensity"),
-            "overall_score": overall,
-        },
-        "timeline": timeline,
-    }
-
-
-# ---------------------------------------------------------------------------
-# WebSocket: Per-Session Metrics Stream
-# ---------------------------------------------------------------------------
 
 @app.websocket("/ws/metrics")
-async def websocket_metrics(ws: WebSocket):
-    """
-    WebSocket endpoint — one AIService or DemoService per connection.
-    The AI agent joins a Stream Video call as a real participant.
-    Metrics and feedback are streamed back to the frontend.
-    """
+async def metrics_socket(ws: WebSocket) -> None:
+    # Browsers don't apply CORS to WebSockets, so check the origin by hand.
+    origin = ws.headers.get("origin")
+    if origin and origin.rstrip("/") not in server_cfg.cors_origins:
+        await ws.close(code=1008, reason="Origin not allowed")
+        return
+
     await ws.accept()
-
-    session_id = uuid.uuid4().hex[:12]
-    current_service: Any = None  # AIService or DemoService
-    start_task: Any = None
-
-    # Helper to send JSON safely
-    async def send(data: Dict[str, Any]) -> None:
-        try:
-            await ws.send_text(json.dumps(data))
-        except Exception:
-            pass
-
-    # Callbacks for AIService / DemoService
-    async def on_metrics(m: Any) -> None:
-        await send({"type": "metrics", "data": m.to_dict()})
-
-    async def on_feedback(fb: Any) -> None:
-        await send({"type": "feedback", "data": fb.to_dict()})
-
-    async def on_status(status: Dict[str, Any]) -> None:
-        await send({"type": "system_status", "payload": status})
-
-    # Communication callbacks (chat, transcript, conversation state)
-    async def on_chat(msg: Any) -> None:
-        await send({"type": "chat", "data": msg.to_dict()})
-
-    async def on_transcript(entry: Any) -> None:
-        await send({"type": "transcript", "data": entry.to_dict()})
-
-    async def on_conversation_state(state: Any) -> None:
-        await send({"type": "conversation_state", "data": state.to_dict()})
-
+    connection = Connection(ws)
     try:
         while True:
-            raw = await ws.receive_text()
-
             try:
-                message = json.loads(raw)
+                message = json.loads(await ws.receive_text())
             except json.JSONDecodeError:
+                await connection.error("Messages must be JSON.")
                 continue
-
-            msg_type = message.get("type", "")
-
-            # ── Start live session (AI agent joins a Stream call) ──
-            if msg_type == "start_session":
-                if current_service is not None:
-                    await send({"type": "error", "message": "Session already active"})
-                    continue
-
-                call_id = message.get("call_id", f"speakai-{session_id}")
-
-                if not sdk_cfg.has_all_keys:
-                    await send({
-                        "type": "error",
-                        "message": (
-                            "Live agent unavailable. Set STREAM_API_KEY, STREAM_API_SECRET, "
-                            "GEMINI_API_KEY, and ELEVENLABS_API_KEY."
-                        ),
-                    })
-                    continue
-
-                try:
-                    service = registry.create(
-                        session_id=session_id,
-                        on_metrics=on_metrics,
-                        on_feedback=on_feedback,
-                        on_status=on_status,
-                        on_chat=on_chat,
-                        on_transcript=on_transcript,
-                        on_conversation_state=on_conversation_state,
-                    )
-                    current_service = service
-                    await send({
-                        "type": "session_starting",
-                        "data": {
-                            "session_id": session_id,
-                            "call_id": call_id,
-                            "session_state": "init",
-                            "session_mode": "unavailable",
-                        },
-                    })
-
-                    async def _start_live_session() -> None:
-                        try:
-                            info = await service.start(call_id=call_id)
-                            await send({"type": "session_started", "data": info})
-                        except Exception as e:
-                            logger.error(f"[{session_id}] Failed to start AI service: {e}")
-                            await registry.stop_service(session_id)
-                            await send({
-                                "type": "error",
-                                "message": f"Failed to start AI agent: {str(e)[:100]}",
-                            })
-
-                    start_task = asyncio.create_task(_start_live_session())
-                except Exception as e:
-                    logger.error(f"[{session_id}] Failed to start AI service: {e}")
-                    await registry.stop_service(session_id)
-                    await send({
-                        "type": "error",
-                        "message": f"Failed to start AI agent: {str(e)[:100]}",
-                    })
-
-            # ── Start demo session ──
-            elif msg_type == "start_demo":
-                if current_service is not None:
-                    await send({"type": "error", "message": "Session already active"})
-                    continue
-
-                demo = DemoService(
-                    session_id=session_id,
-                    on_metrics=on_metrics,
-                    on_feedback=on_feedback,
-                    on_status=on_status,
-                )
-                info = await demo.start()
-                _demo_services[session_id] = demo
-                current_service = demo
-                await send({"type": "demo_started", "data": info})
-
-            # ── Stop session ──
-            elif msg_type == "stop_session":
-                if current_service is None:
-                    continue
-
-                if start_task and not start_task.done():
-                    start_task.cancel()
-                    try:
-                        await start_task
-                    except BaseException:
-                        pass
-                    start_task = None
-
-                if isinstance(current_service, DemoService):
-                    summary = await current_service.stop()
-                    _demo_services.pop(session_id, None)
-                else:
-                    summary = await registry.stop_service(session_id) or {}
-
-                current_service = None
-                await send({"type": "session_stopped", "data": summary})
-
-            # ── Send chat message to AI agent ──
-            elif msg_type == "send_message":
-                text = message.get("text", "").strip()
-                if not text:
-                    continue
-                if current_service is None:
-                    await send({"type": "error", "message": "No active session"})
-                    continue
-                if isinstance(current_service, DemoService):
-                    # In demo mode, echo back a simulated response
-                    await send({"type": "chat", "data": {
-                        "id": uuid.uuid4().hex[:8],
-                        "role": "user",
-                        "content": text,
-                        "timestamp": time.time(),
-                        "source": "text",
-                    }})
-                    await send({"type": "chat", "data": {
-                        "id": uuid.uuid4().hex[:8],
-                        "role": "assistant",
-                        "content": "I'm in demo mode. Start a live session to chat with the AI coach!",
-                        "timestamp": time.time(),
-                        "source": "demo",
-                    }})
-                else:
-                    try:
-                        await current_service.send_chat(text)
-                    except Exception as e:
-                        logger.debug(f"[{session_id}] Chat send error: {e}")
-                        await send({"type": "error", "message": "Failed to send message"})
-
-            # ── Keepalive ──
-            elif msg_type == "ping":
-                await send({"type": "pong"})
-
+            if isinstance(message, dict):
+                await connection.handle(message)
     except WebSocketDisconnect:
-        logger.info(f"[{session_id}] WebSocket disconnected")
-    except Exception as e:
-        logger.error(f"[{session_id}] WebSocket error: {e}", exc_info=True)
+        pass
+    except Exception:
+        logger.exception("WebSocket failed")
     finally:
-        # Clean up on disconnect
-        if start_task and not start_task.done():
-            start_task.cancel()
-            try:
-                await start_task
-            except BaseException:
-                pass
+        await connection.close()
 
-        if current_service is not None:
-            if isinstance(current_service, DemoService):
-                await current_service.stop()
-                _demo_services.pop(session_id, None)
-            else:
-                await registry.stop_service(session_id)
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(
-        "backend.server:app",
-        host=server_cfg.host,
-        port=server_cfg.port,
-        reload=True,
-        log_level="info",
-    )
+
+    uvicorn.run(app, host=server_cfg.host, port=server_cfg.port)

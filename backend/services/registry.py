@@ -1,68 +1,38 @@
 """
-SpeakAI — Service Registry
+SpeakAI — Session Registry
 
-Maps session_id → AIService. Thread-safe via asyncio.
-Extracted for clean separation from the AIService itself.
+Maps session_id → running session, live or demo. Both kinds share the same
+small interface: `is_active`, `status()`, `summary()` and `stop()`.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Dict, Optional
+from typing import Any
 
 logger = logging.getLogger("speakai.registry")
 
 
-class ServiceRegistry:
-    """Maps session_id → AIService. Thread-safe via asyncio."""
-
+class SessionRegistry:
     def __init__(self) -> None:
-        self._services: Dict[str, Any] = {}
+        self._sessions: dict[str, Any] = {}
 
-    def create(
-        self,
-        session_id: str,
-        on_metrics: Optional[Callable] = None,
-        on_feedback: Optional[Callable] = None,
-        on_status: Optional[Callable] = None,
-        on_chat: Optional[Callable] = None,
-        on_transcript: Optional[Callable] = None,
-        on_conversation_state: Optional[Callable] = None,
-    ) -> Any:
-        from .ai_service import AIService
+    def add(self, session: Any) -> None:
+        self._sessions[session.session_id] = session
 
-        service = AIService(
-            session_id=session_id,
-            on_metrics=on_metrics,
-            on_feedback=on_feedback,
-            on_status=on_status,
-            on_chat=on_chat,
-            on_transcript=on_transcript,
-            on_conversation_state=on_conversation_state,
-        )
-        self._services[session_id] = service
-        logger.info(f"ServiceRegistry: created {session_id} (total: {len(self._services)})")
-        return service
+    def get(self, session_id: str) -> Any | None:
+        return self._sessions.get(session_id)
 
-    async def stop_service(self, session_id: str) -> Optional[Dict[str, Any]]:
-        service = self._services.pop(session_id, None)
-        if service:
-            summary = await service.stop()
-            logger.info(f"ServiceRegistry: removed {session_id} (total: {len(self._services)})")
-            return summary
-        return None
+    def all(self) -> list[Any]:
+        return list(self._sessions.values())
+
+    async def stop(self, session_id: str) -> dict[str, Any] | None:
+        session = self._sessions.pop(session_id, None)
+        return await session.stop() if session else None
 
     async def stop_all(self) -> None:
-        for sid in list(self._services.keys()):
-            await self.stop_service(sid)
-
-    def get(self, session_id: str) -> Optional[Any]:
-        return self._services.get(session_id)
-
-    @property
-    def active_count(self) -> int:
-        return len(self._services)
-
-    @property
-    def all_services(self) -> Dict[str, Any]:
-        return dict(self._services)
+        for session_id in list(self._sessions):
+            try:
+                await self.stop(session_id)
+            except Exception:
+                logger.exception("[%s] Failed to stop", session_id)

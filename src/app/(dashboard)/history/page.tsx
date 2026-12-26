@@ -1,164 +1,117 @@
 "use client";
 
 import { useState } from "react";
-import { motion } from "framer-motion";
-import GlassCard from "@/components/ui/GlassCard";
+import { AnimatePresence, motion } from "framer-motion";
+import { ChevronDown, FileVideo, History, Radio, Trash2, Video } from "lucide-react";
+import ScoreChart from "@/components/analytics/ScoreChart";
+import { ScoreRow } from "@/components/dashboard/VideoUploadPanel";
 import Badge from "@/components/ui/Badge";
-import {
-  Clock,
-  TrendingUp,
-  Calendar,
-  ChevronRight,
-  Play,
-  Trash2,
-} from "lucide-react";
-import { getSessions, clearSessions, StoredSession } from "@/lib/sessionStore";
+import EmptyState from "@/components/ui/EmptyState";
+import GlassCard from "@/components/ui/GlassCard";
+import { formatDuration, show } from "@/lib/metrics";
+import { findScenario, type BadgeColor } from "@/lib/scenarios";
+import { clearSessions, deleteSession, useSessions, type StoredSession } from "@/lib/sessionStore";
+import { cn } from "@/lib/utils";
 
-function formatDuration(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return `${m}m ${String(s).padStart(2, "0")}s`;
+const icons = { live: Video, demo: Radio, upload: FileVideo };
+
+function badgeFor(s: StoredSession): { text: string; color: BadgeColor } {
+  if (s.source === "demo") return { text: "Simulated", color: "neutral" };
+  if (s.source === "upload") return { text: "Recording", color: "violet" };
+  return { text: "Live", color: findScenario(s.scenario)?.badge ?? "blue" };
 }
-
-function formatDate(iso: string): string {
-  const d = new Date(iso);
-  return d.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-}
-
-const typeColors: Record<string, "blue" | "violet" | "green" | "warning"> = {
-  Interview: "blue",
-  "MUN Debate": "violet",
-  Pitch: "warning",
-  Presentation: "green",
-  "Free Practice": "neutral" as never,
-};
-
-const container = {
-  hidden: {},
-  show: { transition: { staggerChildren: 0.06 } },
-};
-
-const fadeUp = {
-  hidden: { opacity: 0, y: 15 },
-  show: { opacity: 1, y: 0, transition: { duration: 0.4, ease: [0.25, 0.1, 0.25, 1] as const } },
-};
 
 export default function HistoryPage() {
-  const [sessions, setSessions] = useState<StoredSession[]>(() => getSessions());
+  const sessions = useSessions();
+  const [openId, setOpenId] = useState<string | null>(null);
 
-  const handleClear = () => {
-    clearSessions();
-    setSessions([]);
-  };
+  if (sessions === null) return null; // hydrating
+  if (sessions.length === 0) {
+    return (
+      <EmptyState icon={History} title="No sessions yet">
+        Finish a practice session or analyse a recording, and it appears here.
+      </EmptyState>
+    );
+  }
 
   return (
-    <motion.div
-      variants={container}
-      initial="hidden"
-      animate="show"
-      className="space-y-6"
-    >
-      {/* Header */}
-      <motion.div variants={fadeUp} className="flex items-center justify-between">
-        <div>
-          <h2 className="text-xl font-semibold text-white/90">Session History</h2>
-          <p className="text-sm text-white/40 mt-1">Review your past practice sessions</p>
-        </div>
-        <div className="flex items-center gap-3 text-xs text-white/40">
-          <div className="flex items-center gap-1.5">
-            <Calendar className="w-3.5 h-3.5" />
-            <span>All time</span>
-          </div>
-          <span className="text-white/20">•</span>
-          <span>{sessions.length} sessions</span>
-          {sessions.length > 0 && (
-            <>
-              <span className="text-white/20">•</span>
-              <button
-                onClick={handleClear}
-                className="flex items-center gap-1 text-red-400/60 hover:text-red-400 transition-colors"
-              >
-                <Trash2 className="w-3 h-3" />
-                Clear
-              </button>
-            </>
-          )}
-        </div>
-      </motion.div>
-
-      {/* Sessions List */}
-      {sessions.length === 0 ? (
-        <motion.div variants={fadeUp}>
-          <GlassCard className="p-12 text-center">
-            <Play className="w-8 h-8 text-white/20 mx-auto mb-4" />
-            <h3 className="text-sm font-medium text-white/50 mb-1">No sessions yet</h3>
-            <p className="text-xs text-white/30">
-              Complete a practice session and it will appear here.
-            </p>
-          </GlassCard>
-        </motion.div>
-      ) : (
-        <div className="space-y-3">
-          {sessions.map((session) => (
-            <motion.div key={session.id} variants={fadeUp}>
-              <GlassCard className="p-5 cursor-pointer group">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-4 min-w-0 flex-1">
-                    <div className="flex-shrink-0 w-10 h-10 rounded-xl bg-white/[0.04] border border-white/[0.06] flex items-center justify-center group-hover:bg-white/[0.06] transition-colors">
-                      <Play className="w-4 h-4 text-white/40" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 mb-1">
-                        <h3 className="text-sm font-medium text-white/80 truncate">
-                          {session.title}
-                        </h3>
-                        <Badge variant={typeColors[session.type] || "neutral"}>
-                          {session.type}
-                        </Badge>
-                      </div>
-                      <div className="flex items-center gap-4 text-xs text-white/40">
-                        <span className="flex items-center gap-1">
-                          <Calendar className="w-3 h-3" />
-                          {formatDate(session.date)}
-                        </span>
-                        <span className="flex items-center gap-1">
-                          <Clock className="w-3 h-3" />
-                          {formatDuration(session.durationSeconds)}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-4 flex-shrink-0 ml-4">
-                    <div className="text-right">
-                      <div className="text-lg font-bold text-white/90">
-                        {session.score}
-                      </div>
-                      <div className="flex items-center gap-1 text-xs text-white/40">
-                        <TrendingUp className="w-3 h-3" />
-                        /100
-                      </div>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-white/20 group-hover:text-white/40 transition-colors" />
-                  </div>
-                </div>
-              </GlassCard>
-            </motion.div>
-          ))}
-        </div>
-      )}
-
-      {/* Footer */}
-      <motion.div variants={fadeUp}>
-        <p className="text-center text-xs text-white/20 py-4">
-          {sessions.length > 0
-            ? `Showing all ${sessions.length} sessions`
-            : "Start a practice session to begin building your history"}
+    <div className="space-y-4">
+      <div className="flex items-center justify-between text-sm text-white/55">
+        <p>
+          {sessions.length} {sessions.length === 1 ? "session" : "sessions"}, stored only in this browser
         </p>
-      </motion.div>
-    </motion.div>
+        <button
+          onClick={() => window.confirm("Delete all sessions? This can't be undone.") && clearSessions()}
+          className="flex items-center gap-1.5 text-xs text-[#F87171]/80 hover:text-[#F87171] transition-colors"
+        >
+          <Trash2 className="w-3.5 h-3.5" /> Delete all
+        </button>
+      </div>
+
+      {sessions.map((s) => {
+        const Icon = icons[s.source];
+        const badge = badgeFor(s);
+        const open = openId === s.id;
+        return (
+          <GlassCard key={s.id} hover={false}>
+            <button
+              onClick={() => setOpenId(open ? null : s.id)}
+              aria-expanded={open}
+              className="w-full flex items-center gap-4 p-4 md:p-5 text-left"
+            >
+              <span className="hidden sm:flex w-10 h-10 rounded-xl bg-white/[0.05] items-center justify-center flex-shrink-0">
+                <Icon className="w-4 h-4 text-white/60" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2">
+                  <span className="text-sm font-medium text-white/90 truncate">{s.title}</span>
+                  <Badge variant={badge.color}>{badge.text}</Badge>
+                </span>
+                <span className="block text-xs text-white/50 mt-1">
+                  {new Date(s.date).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })},{" "}
+                  {formatDuration(s.durationSeconds)} long
+                </span>
+              </span>
+              <span className="text-right">
+                <span className="block text-xl font-bold text-white/90">{show(s.score)}</span>
+                <span className="block text-xs text-white/50">out of 100</span>
+              </span>
+              <ChevronDown className={cn("w-4 h-4 text-white/40 transition-transform", open && "rotate-180")} />
+            </button>
+            <AnimatePresence initial={false}>
+              {open && (
+                <motion.div
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: "auto", opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  className="overflow-hidden"
+                >
+                  <div className="p-4 md:p-5 pt-0 md:pt-0 space-y-5">
+                    <ScoreRow score={s.score} metrics={s.metrics} />
+                    {s.fillerWords !== null && (
+                      <p className="text-sm text-white/70">
+                        {s.metrics.words_per_minute !== null &&
+                          `${Math.round(s.metrics.words_per_minute)} words per minute on average. `}
+                        {s.fillerWords} filler {s.fillerWords === 1 ? "word" : "words"} in total.
+                      </p>
+                    )}
+                    <ScoreChart
+                      points={s.timeline.map((p) => ({ ...p, label: formatDuration(p.time) }))}
+                      height={200}
+                    />
+                    <button
+                      onClick={() => deleteSession(s.id)}
+                      className="flex items-center gap-1.5 text-xs text-white/50 hover:text-[#F87171] transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete this session
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </GlassCard>
+        );
+      })}
+    </div>
   );
 }
